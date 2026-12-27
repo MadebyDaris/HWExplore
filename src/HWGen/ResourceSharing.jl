@@ -16,7 +16,8 @@
 #   always_ff ... if (sel_9) n9_hold <= mul0_y; ...  // each node keeps its result
 #
 # `sel_<id>` is high in exactly the cycle node <id> is scheduled to start:
-# `start_i` for the first compute cycle, `done_shift[c-3]` for cycle c >= 3.
+# `start_i` for the first compute cycle, `done_shift[c-3]` for cycle c >= 3
+# (`done_shift[c-2]` when chaining, where compute starts in cycle 1).
 # Because the mux selects are one-hot in time, the shared unit is never asked
 # to do two things at once, the scheduler guarantees it.
 #
@@ -36,7 +37,7 @@
 
 export SHAREABLE_OPS, UnitBinding, bind_units, emit_verilog_shared, sharing_report
 
-const SHAREABLE_OPS = (OP_ADD, OP_SUB, OP_MUL, OP_MOD, OP_SHL, OP_SHR, OP_AND, OP_OR, OP_XOR)
+const SHAREABLE_OPS = (OP_ADD, OP_SUB, OP_MUL, OP_MOD, OP_SHL, OP_SHR, OP_SAR, OP_AND, OP_OR, OP_XOR)
 
 """
     UnitBinding(op, index, nodes)
@@ -123,9 +124,13 @@ end
 
 function emit_verilog_shared(graph::HWGraph, filepath::String, budget)
     W = 32
-    FIRST = 2                                   # first compute cycle == start_i cycle
     budget = check_budget(budget)
-    schedule_asap!(graph; resources=budget)
+    # graph.clock_ps > 0: chain operations against that clock (see Scheduler.jl)
+    schedule_asap!(graph; resources=budget, clock_ps=graph.clock_ps)
+    # the cycle in which start_i is high: cycle 2 under the default rules (cycle 1 only
+    # holds the inputs), cycle 1 when chaining
+    FIRST = chained(graph) ? 1 : 2
+    selwire(c) = c == FIRST ? "start_i" : "done_shift[$(c - FIRST - 1)]"
     units = bind_units(graph, budget)
     shared = [u for u in units if length(u.nodes) >= 2]
     unit_of = Dict{Int,UnitBinding}(id => u for u in shared for id in u.nodes)
@@ -153,8 +158,10 @@ function emit_verilog_shared(graph::HWGraph, filepath::String, budget)
             k = findfirst(==(dep_id), arg_ids)
             return cyc > FIRST ? "rs$(k)_q" : port_names[k]
         elseif dep.op == OP_CONST
-            return "$(W)'d$(dep.const_val)"
+            return sv_const(dep.const_val, W)
         end
+        # chained: computed earlier in this same cycle, not yet in its hold register
+        chainable(graph, dep) && dep.scheduled_cycle == cyc && return comb_wire(dep_id)
         return hold(dep_id)
     end
 
@@ -198,7 +205,7 @@ function emit_verilog_shared(graph::HWGraph, filepath::String, budget)
         for u in shared, id in u.nodes
             c = graph.nodes[id].scheduled_cycle
             push!(L, "    logic $(sel(id));")
-            push!(L, "    assign $(sel(id)) = $(c == FIRST ? "start_i" : "done_shift[$(c-3)]");   // node $id starts in cycle $c")
+            push!(L, "    assign $(sel(id)) = $(selwire(c));   // node $id starts in cycle $c")
         end
         push!(L, "")
         push!(L, "    // Shared functional units")
@@ -225,7 +232,7 @@ function emit_verilog_shared(graph::HWGraph, filepath::String, budget)
     for (id, n) in dedicated
         c = n.scheduled_cycle
         push!(L, "    logic $(sel(id));")
-        push!(L, "    assign $(sel(id)) = $(c == FIRST ? "start_i" : "done_shift[$(c-3)]");   // node $id starts in cycle $c")
+        push!(L, "    assign $(sel(id)) = $(selwire(c));   // node $id starts in cycle $c")
     end
     push!(L, "")
     push!(L, "    // Result holds: each node's value is captured in its own start cycle")
@@ -265,7 +272,7 @@ function emit_verilog_shared(graph::HWGraph, filepath::String, budget)
 
     fin = graph.nodes[out_id]
     final_wire = fin.op == OP_ARG   ? port_names[findfirst(==(out_id), arg_ids)] :
-                 fin.op == OP_CONST ? "$(W)'d$(fin.const_val)" :
+                 fin.op == OP_CONST ? sv_const(fin.const_val, W) :
                  hold(out_id)
     push!(L, "    assign rd_o = $final_wire;")
     push!(L, "    assign done_o = done_shift[$(max_cycle-1)];")

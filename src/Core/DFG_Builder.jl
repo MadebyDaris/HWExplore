@@ -3,6 +3,7 @@ module DFG_Builder
 export Opcode, OP_ARG, OP_CONST, OP_ADD, OP_SUB, OP_MUL, OP_RET
 export OP_SHR, OP_SHL, OP_AND, OP_OR, OP_XOR, OP_MOD, OP_MUX, OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE, OP_LTU, OP_LEU, OP_GTU, OP_GEU, OP_PRIMITIVE
 export OP_REG  # Registered D flip-flop: clocked at state boundaries (FSM backend only)
+export OP_SAR  # Arithmetic shift right
 export DFGNode, HWGraph, OP_LATENCY
 
 @enum Opcode begin
@@ -31,6 +32,7 @@ export DFGNode, HWGraph, OP_LATENCY
     OP_GEU    # Greater than or equal (unsigned)
     OP_PRIMITIVE
     OP_REG      # Registered D flip-flop: clocked at state boundaries (FSM backend only)
+    OP_SAR      # Arithmetic (sign-filling) shift right; OP_SHR is the logical one
 end
 
 # Default cycle latency per opcode.
@@ -60,6 +62,7 @@ const OP_LATENCY = Dict{Opcode,Int}(
     OP_GTU => 1,
     OP_GEU => 1,
     OP_REG => 1,   # One-cycle registered capture
+    OP_SAR => 1,
 )
 
 """
@@ -109,6 +112,9 @@ documentation).
 - `graph_inputs`: ordered [`DFGNode`](@ref) IDs of the `OP_ARG` nodes — operand order, mapped to `rs1_i`, `rs2_i`, ... by the emitter.
 - `graph_outputs`: ordered [`DFGNode`](@ref) IDs of the `OP_RET` nodes.
 - `latency`: total pipeline depth in cycles; `0` until a scheduler (e.g. `schedule_asap!`) fills it in. The convenience constructor `HWGraph(name, nodes, ins, outs)` defaults this to `0`.
+- `clock_ps`: the target clock period the current schedule chains operations against
+  (`schedule_asap!(g; clock_ps=...)`), or `0` for the default one-operation-per-cycle
+  schedule. Set by the schedulers.
 """
 mutable struct HWGraph
     name::String
@@ -116,9 +122,11 @@ mutable struct HWGraph
     graph_inputs::Vector{Int}
     graph_outputs::Vector{Int}
     latency::Int
+    clock_ps::Int
 end
 
-# Convenience constructor — latency defaults to 0 (unscheduled)
-HWGraph(name, nodes, ins, outs) = HWGraph(name, nodes, ins, outs, 0)
+# Convenience constructors — latency defaults to 0 (unscheduled), no chaining
+HWGraph(name, nodes, ins, outs) = HWGraph(name, nodes, ins, outs, 0, 0)
+HWGraph(name, nodes, ins, outs, latency) = HWGraph(name, nodes, ins, outs, latency, 0)
 
 end # module DFG_Builder

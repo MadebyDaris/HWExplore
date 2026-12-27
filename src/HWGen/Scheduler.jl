@@ -5,7 +5,7 @@
 using DataStructures: PriorityQueue
 
 export schedule_asap!, topological_sort, finish_cycle, schedule_alap!, resource_requirements, resource_usage_timeline, schedule_list!, mux_alu_pathways!
-export asap_starts, alap_starts, mobility, check_schedule, forward_inputs
+export asap_starts, alap_starts, mobility, check_schedule, forward_inputs, chain_arrivals
 
 # Timing rules shared by every scheduler in this file (ASAP, ALAP, list):
 #   - OP_ARG / OP_CONST start (and finish) at cycle 1.
@@ -15,6 +15,9 @@ export asap_starts, alap_starts, mobility, check_schedule, forward_inputs
 #     (no +1).
 #   - Latency L of a schedule = the latest finish of any compute node (1 if none).
 # ALAP is these same rules run backwards from L; keep the two in sync.
+#
+# With a target clock period (`clock_ps > 0`, stored in `graph.clock_ps`) the schedulers
+# chain operations instead; see "Operation chaining" below for those rules.
 
 is_primitive_node(node) = hasproperty(node, :primitive) && node.primitive !== nothing
 
@@ -60,12 +63,146 @@ function effective_latency(node)
     return node.latency
 end
 
-"Fill in each node's `latency` from `OP_LATENCY` / `PRIMITIVES` where it is unspecified."
-function assign_latencies!(graph::HWGraph)
+"""
+Fill in each node's `latency` from `OP_LATENCY` / `PRIMITIVES` where it is unspecified.
+With `clock_ps > 0`, an ordinary compute node's latency comes from its estimated delay
+instead: 1 if it fits in a cycle, else `cld(delay, clock_ps)` (primitives keep theirs).
+"""
+function assign_latencies!(graph::HWGraph; clock_ps::Int=0)
     for node in values(graph.nodes)
-        node.latency = effective_latency(node)
+        node.latency = if clock_ps > 0 && delay_timed(node)
+            d = node_delay_ps(graph, node)
+            d <= clock_ps ? 1 : cld(d, clock_ps)
+        else
+            effective_latency(node)
+        end
     end
     return graph
+end
+
+# Ordinary operators, whose latency the chaining rules derive from their delay.
+delay_timed(node) = node.op ∉ (OP_ARG, OP_CONST, OP_RET, OP_REG) && !is_primitive_node(node)
+
+# ---- Operation chaining --------------------------------------------------------------
+#
+# Rules when `graph.clock_ps = T > 0` (times in ps from the start of cycle 1, the cycle in
+# which start_i is high; compute may start in cycle 1, unlike the default rules):
+#   - A node of latency 1 is *chainable*: its result can feed a consumer combinationally
+#     in its own cycle. It starts in the cycle where its last input becomes available and
+#     ends `delay` ps after that, if that still fits in the cycle; otherwise it starts the
+#     next cycle from registered inputs. Its `arrival` is the end time within its cycle.
+#   - A slower node (delay > T, latency cld(delay, T)) or a primitive starts on a cycle
+#     boundary from registered inputs, and its result is registered: available at the
+#     start of the cycle after it finishes.
+#   - Graph inputs and constants are available at time 0.
+# The emitters need nothing more: a consumer scheduled in its producer's finish cycle
+# already reads the producer's combinational wire instead of its register.
+
+chained(graph::HWGraph) = graph.clock_ps > 0
+chainable(graph::HWGraph, node) = chained(graph) && delay_timed(node) && node.latency == 1
+
+# When a node's result can be used, in ps from the start of cycle 1.
+function avail_ps(graph, id, s, arr)
+    n = graph.nodes[id]
+    n.op in (OP_ARG, OP_CONST) && return 0
+    T = graph.clock_ps
+    # (an operator slower than the clock ends past its cycle; it's still registered at the end of it)
+    chainable(graph, n) && return (s[id] - 1) * T + min(arr[id], T)
+    return finish_at(n, s[id]) * T
+end
+
+# Earliest (cycle, arrival) for `node` whose inputs are all available by `t` ps.
+# `extra` ps (a shared unit's operand mux) is added to the node's own delay.
+function chain_place(graph, node, t::Int; extra::Int=0)
+    T = graph.clock_ps
+    chainable(graph, node) || return cld(t, T) + 1, 0
+    d = node_delay_ps(graph, node) + extra
+    c = fld(t, T) + 1
+    o = t - (c - 1) * T
+    o > 0 && o + d > T && return c + 1, d
+    return c, o + d
+end
+
+# ASAP starts and arrivals under the chaining rules.
+function chained_asap(graph::HWGraph)
+    s, arr = Dict{Int,Int}(), Dict{Int,Int}()
+    for id in topological_sort(graph)
+        node = graph.nodes[id]
+        if isempty(node.inputs) || node.op in (OP_ARG, OP_CONST)
+            s[id] = 1
+        elseif node.op == OP_RET
+            s[id] = finish_at(graph.nodes[node.inputs[1]], s[node.inputs[1]])
+        else
+            t = maximum(avail_ps(graph, d, s, arr) for d in forward_inputs(node))
+            s[id], arr[id] = chain_place(graph, node, t)
+        end
+    end
+    return s, arr
+end
+
+"""
+    chain_arrivals(graph, starts=current schedule) -> Dict{Int,Int}
+
+End time (ps into its cycle) of every chainable node for the given start cycles: its
+delay plus the latest arrival among inputs computed in the same cycle.
+"""
+function chain_arrivals(graph::HWGraph, s::Dict{Int,Int}=Dict(id => n.scheduled_cycle for (id, n) in graph.nodes))
+    arr = Dict{Int,Int}()
+    for id in topological_sort(graph)
+        node = graph.nodes[id]
+        chainable(graph, node) || continue
+        a = 0
+        for d in forward_inputs(node)
+            dn = graph.nodes[d]
+            chainable(graph, dn) && s[d] == s[id] && (a = max(a, arr[d]))
+        end
+        arr[id] = a + node_delay_ps(graph, node)
+    end
+    return arr
+end
+
+# ALAP under the chaining rules: the same rules run backwards from the end of cycle L,
+# with required times (the latest a node may end, in ps from the start of cycle 1).
+function chained_alap(graph::HWGraph, L::Int)
+    T = graph.clock_ps
+    consumers = Dict(id => Int[] for id in keys(graph.nodes))
+    for (id, node) in graph.nodes, inp in forward_inputs(node)
+        push!(consumers[inp], id)
+    end
+    ls, arr = Dict{Int,Int}(), Dict{Int,Int}()
+    for id in reverse(topological_sort(graph))
+        node = graph.nodes[id]
+        if node.op in (OP_ARG, OP_CONST)
+            ls[id] = 1
+            continue
+        elseif node.op == OP_RET
+            ls[id] = L
+            continue
+        end
+        R = L * T
+        for c in consumers[id]
+            cn = graph.nodes[c]
+            cn.op == OP_RET && continue
+            # the consumer's start time: inputs must have ended by then
+            need = chainable(graph, cn) ? (ls[c] - 1) * T + arr[c] - node_delay_ps(graph, cn) :
+                                          (ls[c] - 1) * T
+            R = min(R, need)
+        end
+        if chainable(graph, node)
+            d = node_delay_ps(graph, node)
+            c = max(1, cld(R, T))
+            o = R - (c - 1) * T
+            o < d && (c -= 1; o = T)
+            ls[id], arr[id] = c, o
+        else
+            ls[id] = fld(R, T) - effective_latency(node) + 1
+        end
+    end
+    for (id, node) in graph.nodes
+        node.op == OP_RET && !isempty(node.inputs) &&
+            (ls[id] = finish_at(graph.nodes[node.inputs[1]], ls[node.inputs[1]]))
+    end
+    return ls
 end
 
 # finish cycle of `node` if it started at `start` (see the timing rules above)
@@ -132,8 +269,16 @@ end
 #              (or overridden per-node).
 #
 # Graph total latency = max finish_cycle among compute nodes (excl. OP_RET).
-function schedule_asap!(graph::HWGraph; resources=Dict())
-    assign_latencies!(graph)
+#
+# `clock_ps > 0` chains operations against that clock period instead (rules under
+# "Operation chaining" above; delays from Timing.jl), with or without `resources`:
+#   schedule_asap!(g; clock_ps=3000)                          # pipelined, chained
+#   schedule_asap!(g; resources=Dict(OP_MUL => 1), clock_ps=3000)
+function schedule_asap!(graph::HWGraph; resources=Dict(), clock_ps::Int=0)
+    clock_ps >= 0 || error("clock_ps must be >= 0 (0 = one operation per cycle)")
+    graph.clock_ps = clock_ps
+    assign_latencies!(graph; clock_ps)
+    T = clock_ps
 
     # Unconstrained ASAP gives the minimum latency; ALAP at that latency gives
     # each node's deadline (latest start), used below as the list-scheduling
@@ -161,6 +306,33 @@ function schedule_asap!(graph::HWGraph; resources=Dict())
     unscheduled = Set([id for id in keys(graph.nodes) if graph.nodes[id].latency > 0])
     cycle = 1
 
+    # Chaining: arrivals of placed chainable nodes, and the operand-mux delay in front of
+    # a shared unit (about one 2:1 mux level per doubling of the nodes it serves, plus one
+    # for the select fan-out).
+    arr = Dict{Int,Int}()
+    counts = Dict{Any,Int}()
+    for n in values(graph.nodes)
+        n.latency > 0 && (counts[resource_key(n)] = get(counts, resource_key(n), 0) + 1)
+    end
+    function mux_extra(key)
+        b = get(resources, key, typemax(Int))
+        n = get(counts, key, 0)
+        b >= n && return 0
+        return OP_DELAY_PS[OP_MUX] * (ceil(Int, log2(cld(n, b))) + 1)
+    end
+    # chained mode: (fits, arrival) for `node` started in `cycle`
+    function fits(node, cycle)
+        t = maximum(avail_ps(graph, d, graph_starts(), arr) for d in forward_inputs(node); init=0)
+        if chainable(graph, node)
+            o = max(0, t - (cycle - 1) * T)
+            d = node_delay_ps(graph, node) + mux_extra(resource_key(node))
+            # (an operator slower than the clock still has to go somewhere: alone in a cycle)
+            return (o + d <= T || (o == 0 && d > T)), o + d
+        end
+        return t <= (cycle - 1) * T, 0
+    end
+    graph_starts() = Dict(id => n.scheduled_cycle for (id, n) in graph.nodes)
+
     # Continue until all compute nodes scheduled
     while !isempty(unscheduled)
         # Build ready list: nodes whose inputs are scheduled and earliest_start <= cycle
@@ -174,6 +346,10 @@ function schedule_asap!(graph::HWGraph; resources=Dict())
                       : node.inputs)
             )
             if deps_scheduled
+                if T > 0
+                    fits(node, cycle)[1] && push!(ready, id)
+                    continue
+                end
                 # earliest dynamic start based on actual forward deps
                 fwd_deps = (node.op == OP_REG && length(node.inputs) >= 2
                             ? node.inputs[1:1] : node.inputs)
@@ -220,6 +396,7 @@ function schedule_asap!(graph::HWGraph; resources=Dict())
                     for c in cycle:(cycle+lat-1)
                         timeline[c] = get(timeline, c, 0) + 1
                     end
+                    T > 0 && chainable(graph, node) && (arr[id] = fits(node, cycle)[2])
                     node.scheduled_cycle = cycle
                     delete!(unscheduled, id)
                     scheduled_this_cycle = true
@@ -297,6 +474,7 @@ Earliest start cycle of every node with unlimited resources (the timing rules at
 the top of this file). Pure: reads the graph, mutates nothing.
 """
 function asap_starts(graph::HWGraph)::Dict{Int,Int}
+    chained(graph) && return chained_asap(graph)[1]
     s = Dict{Int,Int}()
     fin(id) = finish_at(graph.nodes[id], s[id])
     for id in topological_sort(graph)
@@ -328,6 +506,7 @@ below the minimum latency some starts come out earlier than possible, which
 [`mobility`](@ref) / [`schedule_alap!`](@ref) report as an error.
 """
 function alap_starts(graph::HWGraph, L::Int)::Dict{Int,Int}
+    chained(graph) && return chained_alap(graph, L)
     consumers = Dict(id => Int[] for id in keys(graph.nodes))
     for (id, node) in graph.nodes, inp in forward_inputs(node)
         push!(consumers[inp], id)
@@ -385,8 +564,10 @@ Schedule every node as late as possible while finishing by `latency` (default:
 the minimum latency). Sets each node's `scheduled_cycle` and `graph.latency`;
 throws if `latency` is below the minimum. Unlimited resources, like ASAP.
 """
-function schedule_alap!(graph::HWGraph; latency::Union{Nothing,Int}=nothing)
-    assign_latencies!(graph)
+function schedule_alap!(graph::HWGraph; latency::Union{Nothing,Int}=nothing, clock_ps::Int=0)
+    clock_ps >= 0 || error("clock_ps must be >= 0 (0 = one operation per cycle)")
+    graph.clock_ps = clock_ps
+    assign_latencies!(graph; clock_ps)
     win = mobility(graph; latency)                 # validates the target
     L = latency === nothing ? schedule_latency(graph, asap_starts(graph)) : latency
     ls = alap_starts(graph, L)
@@ -408,6 +589,7 @@ Use it after any scheduler (ASAP, ALAP, list, resource-constrained).
 """
 function check_schedule(graph::HWGraph)
     bad = String[]
+    arr = chained(graph) ? chain_arrivals(graph) : Dict{Int,Int}()
     for id in sort(collect(keys(graph.nodes)))
         node = graph.nodes[id]
         if node.op in (OP_ARG, OP_CONST)
@@ -420,10 +602,22 @@ function check_schedule(graph::HWGraph)
         else
             node.scheduled_cycle >= 1 || push!(bad, "node $id ($(node.op)) is unscheduled (cycle $(node.scheduled_cycle))")
             for d in forward_inputs(node)
-                f = finish_cycle(graph.nodes[d])
-                node.scheduled_cycle >= f + 1 ||
+                dn = graph.nodes[d]
+                f = finish_cycle(dn)
+                # chaining: inputs are usable in cycle 1, and a chainable result in its own
+                # cycle by a chainable consumer (any consumer, if it is ready at 0 ps: wiring)
+                need = !chained(graph) ? f + 1 :
+                       dn.op in (OP_ARG, OP_CONST) ? 1 :
+                       chainable(graph, dn) && (chainable(graph, node) || arr[d] == 0) ? f : f + 1
+                node.scheduled_cycle >= need ||
                     push!(bad, "node $id ($(node.op)) starts at $(node.scheduled_cycle) but input $d finishes at $f")
             end
+        end
+    end
+    if chained(graph) && isempty(bad)
+        for (id, a) in arr
+            a <= graph.clock_ps || node_delay_ps(graph, graph.nodes[id]) > graph.clock_ps ||
+                push!(bad, "node $id ($(graph.nodes[id].op)) ends $a ps into its cycle, past the $(graph.clock_ps) ps clock")
         end
     end
     compute = [n for n in values(graph.nodes) if n.latency > 0]

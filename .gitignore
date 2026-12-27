@@ -64,3 +64,8 @@ Thumbs.db
 /synth/results/*.ys
 # Downloaded PDK liberty files (IHP SG13G2 etc.); see src/DotGen/Synth.jl
 /synth/pdk/
+# DSE per-point build trees (RTL, synthesis logs, Verilator builds) and the synthesis
+# cache; dse/<kernel>/results.csv is kept
+/dse/*/points/
+/dse/*/refs/
+/dse/*/synth_cache.tsv

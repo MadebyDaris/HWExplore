@@ -15,6 +15,7 @@ const OP_RESOURCE_CLASS = Dict{Opcode,Symbol}(
     OP_MUL => :MUL,
     OP_SHR => :SHIFT,
     OP_SHL => :SHIFT,
+    OP_SAR => :SHIFT,
     OP_AND => :ALU,
     OP_OR  => :ALU,
     OP_XOR => :ALU,

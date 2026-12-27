@@ -22,6 +22,8 @@ dot options:
   --round MODE     rne | rtz, applied once at the end (default rne)
   --tree KIND      csa (3:2 compressor tree + 1 CPA) | adder (default csa)
   --stages N       pipeline registers 0..3        (default 2)
+  --norm KIND      fast | serial: float normalize/round back end (default fast)
+  --signext KIND   const | full: sign extension of the tree operands (default const)
   --name NAME      module name                    (default derived from the config)
   --out DIR        output directory               (default hw/rtl/generated/dot)
   --verify         simulate in Verilator against the bit-exact Julia model
@@ -51,7 +53,7 @@ end
 function cmd_dot(args)
     opts, flags = parse_opts(args)
     "help" in flags && (print(USAGE); return 0)
-    known = Set(["a", "b", "block", "acc", "window", "round", "tree", "stages", "name", "out", "vectors", "pdk"])
+    known = Set(["a", "b", "block", "acc", "window", "round", "tree", "stages", "norm", "signext", "name", "out", "vectors", "pdk"])
     for k in keys(opts)
         k in known || error("unknown option --$k")
     end
@@ -61,7 +63,8 @@ function cmd_dot(args)
         block=parse(Int, get(opts, "block", "32")), acc=get(opts, "acc", "fp32"),
         window=win == "exact" ? nothing : parse(Int, win),
         rounding=Symbol(get(opts, "round", "rne")), tree=Symbol(get(opts, "tree", "csa")),
-        stages=parse(Int, get(opts, "stages", "2")), name=get(opts, "name", nothing))
+        stages=parse(Int, get(opts, "stages", "2")), norm=Symbol(get(opts, "norm", "fast")),
+        signext=Symbol(get(opts, "signext", "const")), name=get(opts, "name", nothing))
     out = get(opts, "out", joinpath(DotGen.REPO_ROOT, "hw", "rtl", "generated", "dot"))
     println(describe(cfg))
     path = emit_dot(cfg, out)

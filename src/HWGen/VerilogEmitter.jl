@@ -3,6 +3,16 @@
 
 export emit_verilog, emit_fsm_verilog
 
+# A W-bit SystemVerilog literal for a constant. Negative values are written as their W-bit
+# two's complement (`32'hffffff80` for -128): `32'd-128` is not legal SystemVerilog.
+function sv_const(v, W::Int)
+    v === nothing && return "$(W)'d0"
+    v isa Bool && return "$(W)'d$(Int(v))"
+    v isa Integer || return "$(W)'d$(v)"
+    v >= 0 && return "$(W)'d$(v)"
+    return "$(W)'h" * string(mod(big(v), big(2)^W); base=16)
+end
+
 # Map a DFG opcode to its SystemVerilog operator.
 function op_to_sv(op::Opcode)::String
     op == OP_ADD && return "+"
@@ -20,6 +30,11 @@ function op_to_sv(op::Opcode)::String
     op == OP_LE && return "<="
     op == OP_GT && return ">"
     op == OP_GE && return ">="
+    op == OP_SAR && return ">>>"
+    op == OP_LTU && return "<"
+    op == OP_LEU && return "<="
+    op == OP_GTU && return ">"
+    op == OP_GEU && return ">="
     error("No SV operator for opcode: $op")
 end
 
@@ -40,6 +55,8 @@ function node_rhs(node::DFGNode, resolve::Function, cyc::Int, W::Int)::String
         return "{$(W-1)'b0, \$signed($a) $(op_to_sv(node.op)) \$signed($b)}"
     elseif node.op in (OP_EQ, OP_NEQ, OP_LTU, OP_LEU, OP_GTU, OP_GEU)
         return "{$(W-1)'b0, $a $(op_to_sv(node.op)) $b}"
+    elseif node.op == OP_SAR
+        return "\$signed($a) >>> $b"
     end
     return "$a $(op_to_sv(node.op)) $b"
 end
@@ -161,11 +178,22 @@ re-scheduled for you under that budget.
 
 See also [`emit_fsm_verilog`](@ref) for graphs with loops.
 """
-function emit_verilog(graph::HWGraph, filepath::String; share=nothing)
+function emit_verilog(graph::HWGraph, filepath::String; share=nothing, retimable::Bool=false)
     # `share` = Dict(OP_MUL => 1, ...): re-schedule under that per-opcode unit
     # budget and emit shared functional units + operand muxes instead of one
     # operator per node. See src/HWGen/ResourceSharing.jl.
-    share === nothing || return emit_verilog_shared(graph, filepath, share)
+    # `retimable=true` emits the datapath registers free-running, with no reset (so
+    # `synth_rtl(...; retime=true)` lets ABC move them) and no stall enable (which
+    # would turn into a feedback mux around every flop). The register driving rd_o
+    # keeps both, so it stays where it is. This is safe
+    # because this datapath already requires the operands to be held for the
+    # whole operation (later stages read rs*_i directly): it is a pure function
+    # of the held inputs, so stalling it changes nothing, and only the control
+    # (done shift register, primitive start pulses) has to freeze on stall_i.
+    if share !== nothing
+        retimable && error("[HWExplore] retimable=true is only supported by the pipelined emitter")
+        return emit_verilog_shared(graph, filepath, share)
+    end
     W = 32
     arg_ids = graph.graph_inputs
     ret_node = graph.nodes[graph.graph_outputs[1]]
@@ -195,7 +223,7 @@ function emit_verilog(graph::HWGraph, filepath::String; share=nothing)
         if dep.op == OP_ARG
             return port_names[findfirst(==(dep_id), arg_ids)]
         elseif dep.op == OP_CONST
-            return "$(W)'d$(dep.const_val)"
+            return sv_const(dep.const_val, W)
         end
         dep_finish = finish_cycle(dep)
         if dep_finish < consumer_cycle
@@ -249,8 +277,9 @@ function emit_verilog(graph::HWGraph, filepath::String; share=nothing)
     end
 
     # Pipeline register declarations — one register per cycle from
-    # scheduled_cycle through finish_cycle for each compute node.
-    if max_cycle > 1
+    # scheduled_cycle through finish_cycle for each compute node. Also at latency 1
+    # (only reachable with chaining), so the result is registered like at any latency.
+    begin
         push!(lines, "    // Pipeline stage registers")
         for (id, node) in graph.nodes
             node.op in (OP_ARG, OP_CONST, OP_RET, OP_PRIMITIVE) && continue
@@ -312,29 +341,49 @@ function emit_verilog(graph::HWGraph, filepath::String; share=nothing)
     end
 
     # Pipeline flip-flops — chain registers across multi-cycle latency
-    if max_cycle > 1
-        push!(lines, "    always_ff @(posedge clk_i or negedge rst_ni) begin")
-        push!(lines, "        if (!rst_ni) begin")
-        for (id, node) in graph.nodes
-            node.op in (OP_ARG, OP_CONST, OP_RET, OP_PRIMITIVE) && continue
-            for cyc in node.scheduled_cycle:finish_cycle(node)
-                push!(lines, "            $(reg_wire(id, cyc)) <= '0;")
-            end
-        end
-        push!(lines, "        end else if (!stall_i) begin")
+    begin
+        # (register => value) for every pipeline register
+        assigns = Pair{String,String}[]
         for (id, node) in graph.nodes
             node.op in (OP_ARG, OP_CONST, OP_RET, OP_PRIMITIVE) && continue
             fc = finish_cycle(node)
             # First register captures combinational result
-            push!(lines, "            $(reg_wire(id, node.scheduled_cycle)) <= $(comb_wire(id));")
+            push!(assigns, reg_wire(id, node.scheduled_cycle) => comb_wire(id))
             # Subsequent registers shift the value forward
             for cyc in (node.scheduled_cycle+1):fc
-                push!(lines, "            $(reg_wire(id, cyc)) <= $(reg_wire(id, cyc - 1));")
+                push!(assigns, reg_wire(id, cyc) => reg_wire(id, cyc - 1))
             end
         end
-        push!(lines, "        end")
-        push!(lines, "    end")
-        push!(lines, "")
+        # Retimable: everything free-running except the register driving rd_o, which keeps
+        # its reset and stall enable; synth_rtl doesn't retime reset flops, so it stays
+        # put (logic moved after it would land in the consumer's path, outside the delay
+        # synthesis reports).
+        out_reg = graph.nodes[out_id].op in (OP_ARG, OP_CONST, OP_PRIMITIVE) ? "" :
+                  reg_wire(out_id, finish_cycle(graph.nodes[out_id]))
+        fixed = retimable ? filter(a -> a.first == out_reg, assigns) : assigns
+        free = retimable ? filter(a -> a.first != out_reg, assigns) : Pair{String,String}[]
+        if !isempty(fixed)
+            push!(lines, "    always_ff @(posedge clk_i or negedge rst_ni) begin")
+            push!(lines, "        if (!rst_ni) begin")
+            for (r, _) in fixed
+                push!(lines, "            $r <= '0;")
+            end
+            push!(lines, "        end else if (!stall_i) begin")
+            for (r, v) in fixed
+                push!(lines, "            $r <= $v;")
+            end
+            push!(lines, "        end")
+            push!(lines, "    end")
+            push!(lines, "")
+        end
+        if !isempty(free)
+            push!(lines, "    always_ff @(posedge clk_i) begin")
+            for (r, v) in free
+                push!(lines, "        $r <= $v;")
+            end
+            push!(lines, "    end")
+            push!(lines, "")
+        end
     end
 
     # Output wire — use the final registered value of the output-producing node
@@ -342,11 +391,9 @@ function emit_verilog(graph::HWGraph, filepath::String; share=nothing)
     final_wire = if final_node.op == OP_ARG
         port_names[findfirst(==(out_id), arg_ids)]
     elseif final_node.op == OP_CONST
-        "$(W)'d$(final_node.const_val)"
-    elseif final_node.op == OP_PRIMITIVE || max_cycle > 1
-        reg_wire(out_id, finish_cycle(final_node))
+        sv_const(final_node.const_val, W)
     else
-        comb_wire(out_id)
+        reg_wire(out_id, finish_cycle(final_node))
     end
     push!(lines, "    assign rd_o = $final_wire;")
     push!(lines, "")
@@ -435,7 +482,7 @@ function emit_fsm_verilog(graph::HWGraph, fsm::FSMGraph, filepath::String;
             return idx !== nothing ? port_names[idx] : "rs1_i"
         elseif dep.op == OP_CONST
             cv = dep.const_val !== nothing ? dep.const_val : 0
-            return "$(W)'d$(cv)"
+            return sv_const(cv, W)
         elseif dep_id in analysis.live_across || dep.op == OP_REG
             return state_ff_wire(dep_id)
         else
@@ -679,6 +726,8 @@ function emit_fsm_verilog(graph::HWGraph, fsm::FSMGraph, filepath::String;
                 elseif node.op in (OP_EQ, OP_NEQ, OP_LTU, OP_LEU, OP_GTU, OP_GEU)
                     sv_op = op_to_sv(node.op)
                     push!(lines, "            assign $(lhs) = {$(W-1)'b0, $(rhs_a) $(sv_op) $(rhs_b)};")
+                elseif node.op == OP_SAR
+                    push!(lines, "            assign $(lhs) = \$signed($(rhs_a)) >>> $(rhs_b);")
                 else
                     sv_op = op_to_sv(node.op)
                     push!(lines, "            assign $(lhs) = $(rhs_a) $(sv_op) $(rhs_b);")
