@@ -1,613 +1,455 @@
-# High-Level Compilation Interface
-# Provides user-facing macros and functions to compile Julia code for FPGAs
+# HWExplore.FPGACompiler: GPUCompiler-based compilation of Julia kernels.
+#
+# Two outputs, both driven by one GPUCompiler job (`fpga_job`) for `FPGATarget`:
+#   * typed, optimized Julia IR (`fpga_code_typed`, `fpga_code_ircode`): inference and
+#     inlining run with the FPGA method table, so `@fpga_overlay` definitions replace the
+#     Base/package methods they shadow. This is the level a future HWGraph translator
+#     would consume (inlined user/package code, exact intrinsics and widths).
+#   * LLVM IR (`fpga_compile`, `fpga_code_llvm`, `fpga_code_native`) for vendor HLS tools.
+#
+# The HWGraph generation path (IRTools → IRTranslator) does not use this module.
+
+module FPGACompiler
+
+using GPUCompiler
+using LLVM
+
+export FPGATarget, FPGACompilerParams, FPGA_METHOD_TABLE, @fpga_overlay
+export fpga_job, fpga_compile, fpga_code_llvm, fpga_code_native
+export fpga_code_typed, fpga_code_ircode, validate_kernel, estimate_resources
+export @fpga_kernel, @fpga_pipeline, @fpga_unroll
+export register_pipeline_hint!, register_unroll_hint!, register_kernel!
+export get_pipeline_hint, get_unroll_hint, is_registered_kernel
+export clear_hints!, clear_unroll_hints!
 
 # ============================================================================
-# Global Registry for Macro Hints
+# Hint registry (filled by @fpga_pipeline / @fpga_unroll / @fpga_kernel)
 # ============================================================================
 
-"""
-    HintRegistry
-
-Thread-safe registry for storing compilation hints from macros.
-Maps source location hashes to hint tuples.
-"""
 const PIPELINE_HINTS = Dict{UInt64, NamedTuple{(:ii,), Tuple{Int}}}()
 const UNROLL_HINTS = Dict{UInt64, NamedTuple{(:factor, :full), Tuple{Int, Bool}}}()
 const KERNEL_REGISTRY = Set{Symbol}()
 const REGISTRY_LOCK = ReentrantLock()
 
-"""
-    register_pipeline_hint!(id::UInt64, ii::Int)
+"Register a pipeline hint (target initiation interval) for the loop with hash `id`."
+register_pipeline_hint!(id::UInt64, ii::Int) =
+    lock(() -> (PIPELINE_HINTS[id] = (ii=ii,)), REGISTRY_LOCK)
 
-Register a pipeline hint for a loop identified by its hash.
-"""
-function register_pipeline_hint!(id::UInt64, ii::Int)
-    lock(REGISTRY_LOCK) do
-        PIPELINE_HINTS[id] = (ii=ii,)
-    end
-end
+"Register an unroll hint for the loop with hash `id`."
+register_unroll_hint!(id::UInt64, factor::Int, full::Bool) =
+    lock(() -> (UNROLL_HINTS[id] = (factor=factor, full=full)), REGISTRY_LOCK)
 
-"""
-    register_unroll_hint!(id::UInt64, factor::Int, full::Bool)
+"Register `name` as an FPGA kernel."
+register_kernel!(name::Symbol) = lock(() -> push!(KERNEL_REGISTRY, name), REGISTRY_LOCK)
 
-Register an unroll hint for a loop identified by its hash.
-"""
-function register_unroll_hint!(id::UInt64, factor::Int, full::Bool)
-    lock(REGISTRY_LOCK) do
-        UNROLL_HINTS[id] = (factor=factor, full=full)
-    end
-end
+"Pipeline hint for the loop with hash `id`, or `nothing`."
+get_pipeline_hint(id::UInt64) = lock(() -> get(PIPELINE_HINTS, id, nothing), REGISTRY_LOCK)
 
-"""
-    register_kernel!(name::Symbol)
+"Unroll hint for the loop with hash `id`, or `nothing`."
+get_unroll_hint(id::UInt64) = lock(() -> get(UNROLL_HINTS, id, nothing), REGISTRY_LOCK)
 
-Register a function as an FPGA kernel.
-"""
-function register_kernel!(name::Symbol)
-    lock(REGISTRY_LOCK) do
-        push!(KERNEL_REGISTRY, name)
-    end
-end
+"Whether `name` was registered with `@fpga_kernel`."
+is_registered_kernel(name::Symbol) = lock(() -> name in KERNEL_REGISTRY, REGISTRY_LOCK)
 
-"""
-    get_pipeline_hint(id::UInt64)
+"Clear the unroll hints only."
+clear_unroll_hints!() = lock(() -> (empty!(UNROLL_HINTS); nothing), REGISTRY_LOCK)
 
-Retrieve pipeline hint for a loop, or nothing if not found.
-"""
-function get_pipeline_hint(id::UInt64)
-    lock(REGISTRY_LOCK) do
-        get(PIPELINE_HINTS, id, nothing)
-    end
-end
-
-"""
-    get_unroll_hint(id::UInt64)
-
-Retrieve unroll hint for a loop, or nothing if not found.
-"""
-function get_unroll_hint(id::UInt64)
-    lock(REGISTRY_LOCK) do
-        get(UNROLL_HINTS, id, nothing)
-    end
-end
-
-"""
-    is_registered_kernel(name::Symbol)
-
-Check if a function is registered as an FPGA kernel.
-"""
-function is_registered_kernel(name::Symbol)
-    lock(REGISTRY_LOCK) do
-        name in KERNEL_REGISTRY
-    end
-end
-
-"""
-    clear_hints!()
-
-Clear all registered hints (useful for testing).
-"""
+"Clear every registered hint and kernel (useful for testing)."
 function clear_hints!()
     lock(REGISTRY_LOCK) do
-        empty!(PIPELINE_HINTS)
-        empty!(UNROLL_HINTS)
-        empty!(KERNEL_REGISTRY)
+        empty!(PIPELINE_HINTS); empty!(UNROLL_HINTS); empty!(KERNEL_REGISTRY)
     end
+    return nothing
 end
+
+# ============================================================================
+# Method overlays
+# ============================================================================
 
 """
-    fpga_compile(f, types; params=FPGACompilerParams())
+    FPGA_METHOD_TABLE
 
-Compile a Julia function for FPGA synthesis, returning the LLVM module.
+Overlay method table consulted by the FPGA compiler's interpreter before the global one.
+Methods added with [`@fpga_overlay`](@ref) replace the Base/package methods they shadow
+inside `fpga_*` compilation only; ordinary Julia execution is unaffected.
+"""
+Base.Experimental.@MethodTable FPGA_METHOD_TABLE
 
-# Arguments
-- `f`: The Julia function to compile
-- `types`: Tuple of argument types
-- `params`: Compilation parameters (optional)
+"""
+    @fpga_overlay function f(args...) ... end
 
-# Returns
-- `LLVM.Module`: The optimized LLVM module ready for HLS tools
+Define a method of `f` that is used only when compiling for the FPGA target
+(typed IR and LLVM IR from this module). Typical uses: map a package function onto a
+hardware-friendly implementation, or strip exception paths
+(`@fpga_overlay Base.throw_boundserror(A, I) = Base.inferencebarrier(nothing)`-style).
 
-# Example
 ```julia
-function vadd(A, B, C, n)
-    for i in 1:n
-        @inbounds C[i] = A[i] + B[i]
-    end
-end
-
-mod = fpga_compile(vadd, Tuple{Vector{Float32}, Vector{Float32}, Vector{Float32}, Int})
+mulhi(a::Int32, b::Int32) = Int32((Int64(a) * Int64(b)) >> 32)
+@fpga_overlay mulhi(a::Int32, b::Int32) = my_dsp_mulhi(a, b)
 ```
 """
-function fpga_compile(f, types::Type{<:Tuple}; params=FPGACompilerParams())
-    # Create compilation job using new GPUCompiler API
-    target = FPGATarget()
+macro fpga_overlay(ex)
+    esc(Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@overlay")), __source__,
+             GlobalRef(@__MODULE__, :FPGA_METHOD_TABLE), ex))
+end
 
-    # Get method instance for the function
-    mi = GPUCompiler.methodinstance(typeof(f), types)
+# ============================================================================
+# GPUCompiler target, parameters and runtime
+# ============================================================================
 
-    # Create compiler config and job
-    config = GPUCompiler.CompilerConfig(target, params)
-    job = GPUCompiler.CompilerJob(mi, config)
+"""
+    FPGATarget(; triple=Sys.MACHINE)
 
-    # Compile to LLVM IR within a JuliaContext
-    mod, meta = GPUCompiler.JuliaContext() do ctx
-        GPUCompiler.compile(:llvm, job)
+GPUCompiler target for FPGA flows. The LLVM triple defaults to the host's (so the
+datalayout is one LLVM always supports); HLS front ends usually only need the IR and
+re-target it themselves. Pass e.g. `triple="spir64-unknown-unknown"` when the installed
+LLVM has that backend.
+"""
+Base.@kwdef struct FPGATarget <: GPUCompiler.AbstractCompilerTarget
+    triple::String = Sys.MACHINE
+end
+
+GPUCompiler.llvm_triple(t::FPGATarget) = t.triple
+
+"""
+    FPGACompilerParams(; method_table=FPGA_METHOD_TABLE)
+
+Compiler parameters: the overlay method table used during inference.
+"""
+struct FPGACompilerParams <: GPUCompiler.AbstractCompilerParams
+    method_table::Core.MethodTable
+end
+FPGACompilerParams(; method_table::Core.MethodTable=FPGA_METHOD_TABLE) =
+    FPGACompilerParams(method_table)
+
+# Device runtime: GPUCompiler lowers exceptions/allocations to calls into this module
+# (it does not use the Julia runtime). Hardware has none of these, so they are stubs;
+# validate_kernel reports the code paths that would need them.
+module Runtime
+    signal_exception() = return
+    malloc(sz) = C_NULL
+    report_oom(sz) = return
+    report_exception(ex) = return
+    report_exception_name(ex) = return
+    report_exception_frame(idx, func, file, line) = return
+end
+
+const FPGAJob = GPUCompiler.CompilerJob{FPGATarget, FPGACompilerParams}
+
+GPUCompiler.runtime_module(::FPGAJob) = Runtime
+GPUCompiler.method_table(@nospecialize(job::FPGAJob)) = job.config.params.method_table
+# No vectorization: SIMD shuffles are a CPU artefact, not hardware parallelism.
+GPUCompiler.can_vectorize(@nospecialize(job::FPGAJob)) = false
+
+_tt(types) = Base.to_tuple_type(types)
+
+"""
+    fpga_job(f, types; target=FPGATarget(), params=FPGACompilerParams(), kwargs...)
+
+The GPUCompiler `CompilerJob` for `f(::types...)`. Extra keyword arguments go to
+`GPUCompiler.CompilerConfig` (e.g. `optimize=false`, `validate=false`, `opt_level=1`).
+Kernels are compiled as ordinary functions (`kernel=false`): they may return values.
+Debug info is off and stripped by default (`debug_level=0, strip=true`) so the IR stays readable.
+"""
+function fpga_job(f, types; target::FPGATarget=FPGATarget(),
+                  params::FPGACompilerParams=FPGACompilerParams(), kwargs...)
+    mi = GPUCompiler.methodinstance(typeof(f), _tt(types), Base.get_world_counter())
+    config = GPUCompiler.CompilerConfig(target, params; kernel=false, debug_level=0, strip=true, kwargs...)
+    return GPUCompiler.CompilerJob(mi, config)
+end
+
+# ============================================================================
+# Typed Julia IR
+# ============================================================================
+
+"""
+    fpga_code_typed(f, types; optimize=true, kwargs...) -> CodeInfo => return type
+
+Typed Julia IR of `f(::types...)` as inferred by the FPGA compiler's interpreter:
+with `optimize=true`, calls are inlined and constants propagated, and `@fpga_overlay`
+methods are used in place of the ones they shadow. `kwargs` go to [`fpga_job`](@ref).
+"""
+function fpga_code_typed(f, types; optimize::Bool=true, kwargs...)
+    job = fpga_job(f, types; kwargs...)
+    return only(GPUCompiler.code_typed(job; optimize))
+end
+
+"""
+    fpga_code_ircode(f, types; kwargs...) -> IRCode => return type
+
+Like [`fpga_code_typed`](@ref) with `optimize=true`, but returns the compiler's
+`Core.Compiler.IRCode` (SSA with explicit CFG and φ nodes), the form an IR-to-HWGraph
+translator walks.
+"""
+function fpga_code_ircode(f, types; kwargs...)
+    job = fpga_job(f, types; kwargs...)
+    interp = GPUCompiler.get_interpreter(job)
+    return only(Base.code_ircode_by_type(job.source.specTypes; interp))
+end
+
+# ============================================================================
+# LLVM IR
+# ============================================================================
+
+"""
+    fpga_compile(fn, f, types; kwargs...)
+    fpga_compile(f, types; kwargs...) -> LLVM.Module
+
+Compile `f(::types...)` to LLVM IR. The module lives in an LLVM context, so the
+do-block form `fpga_compile(f, types) do mod ... end` is the safe one: it creates a
+context, calls `fn(mod)` and returns its result. The two-argument form requires an
+active context (e.g. inside `GPUCompiler.JuliaContext() do ctx ... end`) and returns the
+module. `kwargs` go to [`fpga_job`](@ref).
+
+```julia
+sat8(a::Int8, b::Int8) = Int8(clamp(Int16(a) + Int16(b), -128, 127))
+fpga_compile(sat8, Tuple{Int8,Int8}) do mod
+    string(mod)
+end
+```
+"""
+function fpga_compile(fn::Function, f, types; kwargs...)
+    job = fpga_job(f, types; kwargs...)
+    GPUCompiler.JuliaContext() do ctx
+        mod, _ = GPUCompiler.compile(:llvm, job)
+        try
+            fn(mod)
+        finally
+            dispose(mod)
+        end
     end
+end
 
+function fpga_compile(f, types; kwargs...)
+    LLVM.context(; throw_error=false) === nothing &&
+        error("fpga_compile(f, types) needs an active LLVM context; use the do-block form " *
+              "`fpga_compile(f, types) do mod ... end` or fpga_code_llvm instead")
+    job = fpga_job(f, types; kwargs...)
+    mod, _ = GPUCompiler.compile(:llvm, job)
     return mod
 end
 
 """
-    fpga_code_llvm(f, types; params=FPGACompilerParams())
+    fpga_code_llvm(f, types; kwargs...) -> String
 
-Return the LLVM IR as a string for inspection.
+The LLVM IR module of `f(::types...)` as text.
+"""
+fpga_code_llvm(f, types; kwargs...) = fpga_compile(string, f, types; kwargs...)
 
-# Example
+"""
+    fpga_code_native(f, types; format=:ll, output=nothing, kwargs...) -> path
+
+Write the LLVM IR of `f(::types...)` to a file for a vendor HLS tool: text IR
+(`format=:ll`) or bitcode (`format=:bc`). The file name defaults to
+`<name>_fpga.ll|bc` in the current directory.
+
 ```julia
-ir = fpga_code_llvm(vadd, Tuple{Vector{Float32}, Vector{Float32}, Vector{Float32}, Int})
-println(ir)
+path = fpga_code_native(sat8, Tuple{Int8,Int8}; output="sat8.ll")
+run(`vitis_hls -f \$path`)   # vendor tools are not required by this function
 ```
 """
-function fpga_code_llvm(f, types::Type{<:Tuple}; params=FPGACompilerParams())
-    mod = fpga_compile(f, types; params=params)
-    return string(mod)
-end
-
-"""
-    fpga_code_native(f, types; format=:ll, output=nothing, params=FPGACompilerParams())
-
-Write the compiled LLVM IR to a file for use with HLS tools.
-
-# Arguments
-- `f`: Function to compile
-- `types`: Argument types
-- `format`: Output format (`:ll` for text IR, `:bc` for bitcode)
-- `output`: Output file path (auto-generated if not provided)
-- `params`: Compilation parameters
-
-# Returns
-- Path to the output file
-
-# Example
-```julia
-# Generate LLVM IR file
-path = fpga_code_native(vadd, Tuple{Vector{Float32}...}, format=:ll)
-
-# Feed to vendor HLS tool
-run(`vitis_hls -f \$path`)  # AMD Vitis
-run(`aoc \$path`)            # Intel oneAPI
-```
-"""
-function fpga_code_native(f, types::Type{<:Tuple};
-                          format::Symbol=:ll,
-                          output::Union{String, Nothing}=nothing,
-                          params=FPGACompilerParams())
-
-    mod = fpga_compile(f, types; params=params)
-
-    # Generate output filename if not provided
-    if output === nothing
-        fname = string(nameof(f))
-        ext = format == :bc ? ".bc" : ".ll"
-        output = fname * "_fpga" * ext
+function fpga_code_native(f, types; format::Symbol=:ll,
+                          output::Union{AbstractString,Nothing}=nothing, kwargs...)
+    format in (:ll, :bc) || throw(ArgumentError("format must be :ll or :bc, got :$format"))
+    output = something(output, string(nameof(f), "_fpga", format == :bc ? ".bc" : ".ll"))
+    fpga_compile(f, types; kwargs...) do mod
+        format == :bc ? write(output, mod) : write(output, string(mod))
     end
-
-    # Write to file
-    if format == :bc
-        LLVM.write_bitcode_to_file(mod, output)
-    else
-        open(output, "w") do io
-            write(io, string(mod))
-        end
-    end
-
     return output
 end
 
 # ============================================================================
-# Macro Interface (Future Work)
+# Validation and estimates
+# ============================================================================
+
+# Resolve the callee of a `:call` statement to a value when it is a global constant.
+function _callee(ci, @nospecialize(x))
+    x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+    x isa QuoteNode && return x.value
+    x isa Core.SSAValue && return nothing
+    return x
+end
+
+_argtype(ci, @nospecialize(x)) =
+    x isa Core.Argument ? ci.slottypes[x.n] :
+    x isa Core.SSAValue ? ci.ssavaluetypes[x.id] : typeof(x)
+
+const _THROWERS = r"^throw|_throw|^error$"
+
+"""
+    validate_kernel(f, types) -> Vector{String}
+
+Synthesizability check on the optimized typed IR produced by the FPGA interpreter
+(overlays applied). Returns one message per problem; empty means none found:
+
+- non-concrete argument or return types;
+- dynamic dispatch (a call that inference could not resolve);
+- runtime/foreign calls (`ccall`, heap allocation such as `jl_alloc_genericmemory`);
+- mutable object construction and array resizing (`setfield!` on an `Array`);
+- exception paths (`throw`, bounds-check errors; use `@inbounds` or an overlay);
+- `try`/`catch`;
+- recursion and calls that were not inlined.
+"""
+function validate_kernel(f, types)
+    tt = _tt(types)
+    issues = String[]
+    fname = nameof(f)
+    for (i, t) in enumerate(tt.parameters)
+        isconcretetype(t) || push!(issues, "argument $i has non-concrete type $t")
+    end
+    hasmethod(f, tt) || (push!(issues, "no method of $fname for $tt"); return issues)
+
+    ci, rt = try
+        fpga_code_typed(f, tt; optimize=true)
+    catch e
+        push!(issues, "type inference failed: $(sprint(showerror, e))")
+        return issues
+    end
+    isconcretetype(rt) || rt === Union{} ||
+        push!(issues, "return type $rt is not concrete (type instability)")
+    rt === Union{} && push!(issues, "$fname always throws")
+
+    self = which(f, tt)
+    seen = Set{String}()
+    note!(msg) = msg in seen || (push!(seen, msg); push!(issues, msg))
+
+    for stmt in ci.code
+        if stmt isa Core.EnterNode
+            note!("try/catch in $fname is not supported")
+        elseif stmt isa Expr && stmt.head === :foreigncall
+            name = stmt.args[1]
+            name = name isa QuoteNode ? name.value : name
+            note!("runtime/foreign call $(repr(name)) in $fname (allocation or ccall)")
+        elseif stmt isa Expr && stmt.head === :new
+            T = _callee(ci, stmt.args[1])
+            T isa Type && ismutabletype(T) &&
+                note!("heap allocation of mutable $T in $fname")
+        elseif stmt isa Expr && stmt.head === :invoke
+            mi = stmt.args[1]
+            mi isa Core.CodeInstance && (mi = mi.def)
+            m = mi isa Core.MethodInstance ? mi.def : nothing
+            mname = m isa Method ? string(m.name) : string(mi)
+            if m === self
+                note!("recursion in $fname: FPGAs need a static call graph")
+            elseif occursin(_THROWERS, mname)
+                note!("exception path ($mname) in $fname: use @inbounds or an @fpga_overlay")
+            else
+                note!("call to $mname was not inlined in $fname")
+            end
+        elseif stmt isa Expr && stmt.head === :call
+            g = _callee(ci, stmt.args[1])
+            if g === Core.throw
+                note!("exception path (throw) in $fname")
+            elseif g === Core.setfield! && length(stmt.args) >= 2 &&
+                   _argtype(ci, stmt.args[2]) <: Array
+                note!("array mutation/resizing in $fname (push!, resize!, ...)")
+            elseif g isa Core.Builtin || g isa Core.IntrinsicFunction
+                # fine: maps to an operator or a field access
+            else
+                note!("dynamic dispatch on $(something(g, stmt.args[1])) in $fname")
+            end
+        end
+    end
+    return issues
+end
+
+"""
+    estimate_resources(f, types) -> Dict{String,Int}
+
+Very rough FPGA resource estimate from the LLVM IR: one DSP per multiply, 10 LUTs per
+add/sub, one BRAM port per load/store, one FF per instruction.
+"""
+function estimate_resources(f, types)
+    fpga_compile(f, types) do mod
+        r = Dict("estimated_luts" => 0, "estimated_ffs" => 0,
+                 "estimated_dsps" => 0, "estimated_brams" => 0)
+        for fn in LLVM.functions(mod), bb in LLVM.blocks(fn), inst in LLVM.instructions(bb)
+            op = LLVM.opcode(inst)
+            if op == LLVM.API.LLVMFMul || op == LLVM.API.LLVMMul
+                r["estimated_dsps"] += 1
+            elseif op == LLVM.API.LLVMAdd || op == LLVM.API.LLVMSub
+                r["estimated_luts"] += 10
+            elseif op == LLVM.API.LLVMLoad || op == LLVM.API.LLVMStore
+                r["estimated_brams"] += 1
+            end
+            r["estimated_ffs"] += 1
+        end
+        r
+    end
+end
+
+# ============================================================================
+# Annotation macros (record hints; Julia semantics unchanged)
 # ============================================================================
 
 """
-    @fpga_kernel function_definition
+    @fpga_kernel function f(...) ... end
 
-Mark a function for FPGA compilation with automatic optimization hints.
-
-This macro:
-1. Registers the function as an FPGA kernel
-2. Adds validation checks for FPGA compatibility
-3. Enables optimization hints from nested @pipeline and @unroll macros
-
-# Example
-```julia
-@fpga_kernel function matrix_mul(A, B, C, M, N, K)
-    for i in 1:M
-        for j in 1:N
-            sum = 0.0f0
-            for k in 1:K
-                @inbounds sum += A[i, k] * B[k, j]
-            end
-            @inbounds C[i, j] = sum
-        end
-    end
-end
-```
-
-# FPGA Kernel Constraints
-- No dynamic memory allocation (push!, resize!, Array constructors)
-- No exceptions (use @inbounds for array access)
-- No recursion (all functions must inline)
-- All types must be statically inferrable
+Define `f` and register it as an FPGA kernel (`is_registered_kernel(:f)`).
+Kernels should be type-stable, allocation-free, exception-free and non-recursive;
+check with [`validate_kernel`](@ref).
 """
 macro fpga_kernel(expr)
-    # Validate that we have a function definition
-    if !Meta.isexpr(expr, :function) && !Meta.isexpr(expr, :(=))
-        error("@fpga_kernel expects a function definition")
-    end
-
-    # Extract function name
-    func_name = if Meta.isexpr(expr, :function)
-        if Meta.isexpr(expr.args[1], :call)
-            expr.args[1].args[1]
-        elseif Meta.isexpr(expr.args[1], :where)
-            expr.args[1].args[1].args[1]
-        else
-            error("Could not extract function name from @fpga_kernel")
-        end
-    else
-        # Short-form function: f(x) = ...
-        if Meta.isexpr(expr.args[1], :call)
-            expr.args[1].args[1]
-        else
-            error("Could not extract function name from @fpga_kernel")
-        end
-    end
-
-    # Generate registration and wrapped function
+    Meta.isexpr(expr, (:function, :(=))) || error("@fpga_kernel expects a function definition")
+    sig = expr.args[1]
+    Meta.isexpr(sig, :where) && (sig = sig.args[1])
+    Meta.isexpr(sig, :(::)) && (sig = sig.args[1])
+    Meta.isexpr(sig, :call) || error("could not extract the function name in @fpga_kernel")
+    name = sig.args[1]
     quote
-        # Register this function as an FPGA kernel
-        $FPGACompiler.register_kernel!($(QuoteNode(func_name)))
-
-        # Define the function
+        $(register_kernel!)($(QuoteNode(name)))
         $(esc(expr))
     end
 end
 
 """
-    @pipeline [II=n] loop
+    @fpga_pipeline [II=n] loop
 
-Mark a loop for hardware pipelining with target initiation interval.
-
-Pipelining overlaps loop iterations in hardware, allowing multiple iterations
-to be "in flight" simultaneously. The Initiation Interval (II) specifies how
-many clock cycles between starting consecutive iterations.
-
-# Arguments
-- `II=n`: Target Initiation Interval (default: 1)
-  - II=1: Start a new iteration every clock cycle (maximum throughput)
-  - II=2: Start a new iteration every 2 clock cycles (half throughput)
-
-# Example
-```julia
-@fpga_kernel function pipelined_sum(A, n)
-    sum = 0.0f0
-    @pipeline II=1 for i in 1:n
-        @inbounds sum += A[i]
-    end
-    return sum
-end
-```
-
-# Hardware Effect
-The HLS tool will insert pipeline registers and schedule operations to achieve
-the target II. A lower II requires more hardware resources but provides higher
-throughput.
+Record a pipelining hint (target initiation interval, default 1) for `loop`, keyed by
+the loop expression's hash, then run the loop unchanged.
 """
-macro pipeline(args...)
-    if length(args) == 0
-        error("@pipeline requires a loop expression")
-    end
-
-    # Default II
+macro fpga_pipeline(args...)
+    isempty(args) && error("@fpga_pipeline requires a loop expression")
     ii = 1
-    loop_expr = nothing
-
-    if length(args) == 1
-        # No II specified, use default
-        loop_expr = args[1]
-    else
-        # Parse II=n parameter
-        for i in 1:(length(args)-1)
-            arg = args[i]
-            if Meta.isexpr(arg, :(=)) && arg.args[1] == :II
-                ii = arg.args[2]
-                if !(ii isa Integer)
-                    error("@pipeline II must be an integer, got: $ii")
-                end
-            else
-                error("@pipeline: unknown parameter: $arg. Expected II=n")
-            end
-        end
-        loop_expr = args[end]
+    for a in args[1:end-1]
+        Meta.isexpr(a, :(=)) && a.args[1] == :II && a.args[2] isa Integer ||
+            error("@fpga_pipeline: unknown parameter $a, expected II=n")
+        ii = a.args[2]
     end
-
-    # Validate loop expression
-    if !Meta.isexpr(loop_expr, :for) && !Meta.isexpr(loop_expr, :while)
-        error("@pipeline expects a for or while loop, got: $(typeof(loop_expr))")
-    end
-
-    # Generate a unique ID for this loop based on its content
-    loop_id = hash(loop_expr)
-
-    # Generate code that registers the hint and executes the loop
+    loop = args[end]
+    Meta.isexpr(loop, (:for, :while)) || error("@fpga_pipeline expects a for or while loop")
     quote
-        # Register the pipeline hint at runtime
-        $FPGACompiler.register_pipeline_hint!($(UInt64(loop_id)), $ii)
-
-        # Execute the loop (unchanged semantics in Julia)
-        $(esc(loop_expr))
+        $(register_pipeline_hint!)($(hash(loop)), $ii)
+        $(esc(loop))
     end
 end
 
 """
-    @unroll [factor=n] [full=true] loop
+    @fpga_unroll [factor=n] [full=true] loop
 
-Mark a loop for hardware unrolling.
-
-Unrolling duplicates the loop body hardware, allowing parallel execution
-of multiple loop iterations. This trades silicon area for throughput.
-
-# Arguments
-- `factor=n`: Number of iterations to unroll (default: depends on loop bounds)
-- `full=true`: Fully unroll the loop (ignore factor)
-
-# Example
-```julia
-@fpga_kernel function unrolled_dot(A, B, n)
-    sum = 0.0f0
-    @unroll factor=4 for i in 1:n
-        @inbounds sum += A[i] * B[i]
-    end
-    return sum
-end
-
-# Full unroll for small loops
-@unroll full=true for i in 1:8
-    # Generates 8 parallel hardware units
-end
-```
-
-# Hardware Effect
-- `factor=4`: Loop body is replicated 4 times, processing 4 elements per iteration
-- `full=true`: Entire loop is converted to parallel hardware (no loop counter)
-
-# Best Practices
-- Match unroll factor to memory partition factor for parallel access
-- Use full unroll only for loops with small, compile-time known bounds
-- Higher unroll factors increase resource usage
+Record an unroll hint for `loop` (for HLS back ends), then run the loop unchanged.
+For HWGraph generation use `HWExplore.@unroll`, which rewrites the loop.
 """
-macro unroll(args...)
-    if length(args) == 0
-        error("@unroll requires a loop expression")
-    end
-
-    # Defaults
-    factor = 0  # 0 means "let HLS decide" or "full unroll if full=true"
-    full = false
-    loop_expr = nothing
-
-    if length(args) == 1
-        # No parameters specified
-        loop_expr = args[1]
-    else
-        # Parse factor=n and/or full=true parameters
-        for i in 1:(length(args)-1)
-            arg = args[i]
-            if Meta.isexpr(arg, :(=))
-                param_name = arg.args[1]
-                param_val = arg.args[2]
-
-                if param_name == :factor
-                    if !(param_val isa Integer)
-                        error("@unroll factor must be an integer, got: $param_val")
-                    end
-                    factor = param_val
-                elseif param_name == :full
-                    if !(param_val isa Bool)
-                        error("@unroll full must be a boolean, got: $param_val")
-                    end
-                    full = param_val
-                else
-                    error("@unroll: unknown parameter: $param_name. Expected factor=n or full=true")
-                end
-            else
-                error("@unroll: expected parameter=value, got: $arg")
-            end
+macro fpga_unroll(args...)
+    isempty(args) && error("@fpga_unroll requires a loop expression")
+    factor, full = 0, false
+    for a in args[1:end-1]
+        Meta.isexpr(a, :(=)) || error("@fpga_unroll: expected parameter=value, got $a")
+        k, v = a.args
+        if k == :factor && v isa Integer
+            factor = v
+        elseif k == :full && v isa Bool
+            full = v
+        else
+            error("@fpga_unroll: bad parameter $a, expected factor=n or full=true|false")
         end
-        loop_expr = args[end]
     end
-
-    # Validate loop expression
-    if !Meta.isexpr(loop_expr, :for) && !Meta.isexpr(loop_expr, :while)
-        error("@unroll expects a for or while loop, got: $(typeof(loop_expr))")
-    end
-
-    # Generate a unique ID for this loop
-    loop_id = hash(loop_expr)
-
-    # Generate code that registers the hint and executes the loop
+    loop = args[end]
+    Meta.isexpr(loop, (:for, :while)) || error("@fpga_unroll expects a for or while loop")
     quote
-        # Register the unroll hint at runtime
-        $FPGACompiler.register_unroll_hint!($(UInt64(loop_id)), $factor, $full)
-
-        # Execute the loop (unchanged semantics in Julia)
-        $(esc(loop_expr))
+        $(register_unroll_hint!)($(hash(loop)), $factor, $full)
+        $(esc(loop))
     end
 end
 
-# ============================================================================
-# Utility Functions
-# ============================================================================
-
-"""
-    validate_kernel(f, types)
-
-Check if a function is valid for FPGA compilation.
-Returns a list of warnings/errors about potential synthesis issues.
-
-# Checks performed:
-- Dynamic memory allocation (push!, resize!, Array constructors)
-- Recursion (self-referential calls)
-- Exception handling (try/catch blocks)
-- Type inferrability (Any types in signature)
-- Forbidden function calls (GC, I/O, etc.)
-"""
-function validate_kernel(f, types::Type{<:Tuple})
-    issues = String[]
-
-    # Get the method instance for the given types
-    method_instance = try
-        Base.method_instances(f, types)
-    catch
-        push!(issues, "Could not find method instance for $(nameof(f)) with types $types")
-        return issues
-    end
-
-    if isempty(method_instance)
-        push!(issues, "No matching method found for $(nameof(f)) with types $types")
-        return issues
-    end
-
-    # Check for Any types in the signature (poor type inference)
-    type_params = types.parameters
-    for (i, t) in enumerate(type_params)
-        if t === Any
-            push!(issues, "Argument $i has type Any - FPGA requires concrete types")
-        end
-    end
-
-    # Get the code info for analysis
-    code_info = try
-        code_typed(f, types; optimize=false)
-    catch e
-        push!(issues, "Type inference failed: $e")
-        return issues
-    end
-
-    if !isempty(code_info)
-        ci = code_info[1][1]  # CodeInfo
-
-        # Analyze the typed code
-        analyze_code_info!(issues, ci, nameof(f))
-    end
-
-    return issues
-end
-
-"""
-    analyze_code_info!(issues, ci, func_name)
-
-Analyze CodeInfo for FPGA-incompatible patterns.
-"""
-function analyze_code_info!(issues::Vector{String}, ci, func_name)
-    # List of forbidden function patterns
-    forbidden_patterns = [
-        # Memory allocation
-        r"push!" => "Dynamic array growth (push!) not supported",
-        r"append!" => "Dynamic array growth (append!) not supported",
-        r"resize!" => "Dynamic array resize not supported",
-        r"sizehint!" => "Dynamic array hints not supported",
-        r"Vector\{" => "Dynamic Vector construction not supported",
-        r"Array\{.*\}\(undef" => "Dynamic Array allocation not supported",
-
-        # Exception handling
-        r"throw" => "Exception throwing not supported",
-        r"error\(" => "Error calls not supported",
-        r"@assert" => "Runtime assertions not supported (use compile-time checks)",
-
-        # I/O operations
-        r"print" => "I/O operations not supported",
-        r"read\(" => "File I/O not supported",
-        r"write\(" => "File I/O not supported (except array assignment)",
-        r"open\(" => "File operations not supported",
-
-        # Task/threading
-        r"@spawn" => "Task spawning not supported",
-        r"@threads" => "Threading not supported",
-        r"@async" => "Async operations not supported",
-
-        # GC-related
-        r"finalize" => "Finalizers not supported",
-        r"gc\(" => "Manual GC calls not supported",
-    ]
-
-    # Convert CodeInfo to string for pattern matching
-    code_str = string(ci)
-
-    for (pattern, message) in forbidden_patterns
-        if occursin(pattern, code_str)
-            push!(issues, "$message in $func_name")
-        end
-    end
-
-    # Check for recursion by looking for calls to the same function
-    func_str = string(func_name)
-    if occursin(Regex("invoke.*$func_str"), code_str)
-        push!(issues, "Potential recursion detected in $func_name - FPGAs require static call graphs")
-    end
-
-    # Check for try/catch blocks
-    if occursin(r"enter.*try", code_str) || occursin("catch", code_str)
-        push!(issues, "Exception handling (try/catch) not supported in $func_name")
-    end
-end
-
-"""
-    code_typed(f, types; optimize=false)
-
-Get the typed code for a function with specific argument types.
-Wrapper around Julia's code introspection.
-"""
-function code_typed(f, types::Type{<:Tuple}; optimize::Bool=false)
-    return Base.code_typed(f, types; optimize=optimize)
-end
-
-"""
-    estimate_resources(f, types)
-
-Estimate FPGA resource usage (LUTs, FFs, DSPs, BRAMs) for a kernel.
-This is a rough estimate based on IR analysis.
-"""
-function estimate_resources(f, types::Type{<:Tuple})
-    mod = fpga_compile(f, types)
-
-    resources = Dict{String, Int}(
-        "estimated_luts" => 0,
-        "estimated_ffs" => 0,
-        "estimated_dsps" => 0,
-        "estimated_brams" => 0
-    )
-
-    # Count operations in the IR to estimate resources
-    for func in LLVM.functions(mod)
-        for bb in LLVM.blocks(func)
-            for inst in LLVM.instructions(bb)
-                opcode = LLVM.opcode(inst)
-
-                # Rough estimates based on operation type
-                if opcode == LLVM.API.LLVMFMul || opcode == LLVM.API.LLVMMul
-                    resources["estimated_dsps"] += 1
-                elseif opcode == LLVM.API.LLVMAdd || opcode == LLVM.API.LLVMSub
-                    resources["estimated_luts"] += 10
-                elseif opcode == LLVM.API.LLVMLoad || opcode == LLVM.API.LLVMStore
-                    resources["estimated_brams"] += 1
-                end
-
-                resources["estimated_ffs"] += 1  # Rough: each op needs some FFs
-            end
-        end
-    end
-
-    return resources
-end
+end # module FPGACompiler

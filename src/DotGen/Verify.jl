@@ -178,13 +178,15 @@ end
 passed(r::VerifyResult) = r.errors == 0 && r.vectors > 0
 
 """
-    verify_dot(cfg; dir, nrand=5000, exhaustive=true, seed=1, verbose=true) -> VerifyResult
+    verify_dot(cfg; dir, nrand=5000, exhaustive=true, seed=1, verbose=true, jobs) -> VerifyResult
 
 Generate the RTL and vectors for `cfg`, build a Verilator simulation and check
-every output bit-exactly against [`dot_ref`](@ref).
+every output bit-exactly against [`dot_ref`](@ref). `jobs` is Verilator's build parallelism
+(`-j`; 0 = every core), by default `\$HWX_VERILATOR_JOBS` or 0.
 """
 function verify_dot(c::DotConfig; dir::AbstractString=mktempdir(), nrand::Int=5000,
-                    exhaustive::Bool=true, seed::Int=1, verbose::Bool=true)
+                    exhaustive::Bool=true, seed::Int=1, verbose::Bool=true,
+                    jobs::Int=parse(Int, get(ENV, "HWX_VERILATOR_JOBS", "0")))
     Sys.which("verilator") === nothing && error("verilator not found on PATH")
     mkpath(dir)
     rtl = emit_dot(c, dir)
@@ -195,7 +197,7 @@ function verify_dot(c::DotConfig; dir::AbstractString=mktempdir(), nrand::Int=50
     foreach(v -> kinds[v.kind] = get(kinds, v.kind, 0) + 1, vs)
     verbose && println("[verify] $(length(vs)) vectors (", join(["$k=$n" for (k, n) in sort(collect(kinds))], ", "), ")")
     obj = joinpath(dir, "obj_dir")
-    build = `verilator --binary --timing -j 0 -O2 -Wno-fatal -Wno-lint -Wno-style --top-module tb -Mdir $obj $tb $rtl`
+    build = `verilator --binary --timing -j $jobs -O2 -Wno-fatal -Wno-lint -Wno-style --top-module tb -Mdir $obj $tb $rtl`
     out = IOBuffer()
     ok = success(pipeline(build; stdout=out, stderr=out))
     ok || error("verilator build failed:\n" * String(take!(out)))

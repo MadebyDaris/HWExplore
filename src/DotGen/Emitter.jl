@@ -8,6 +8,8 @@
 #              against the block-max exponent)  → one signed term
 #   block:     ONE reduction of all K terms  (3:2 carry-save tree + one CPA, or adder tree)
 #              ONE normalize (leading-zero count + shift) and ONE rounding to the output
+#              (norm=:fast: leading-one search on the one's complement while |S| is formed,
+#              log-depth and capped at the subnormal boundary, one shifter, trailing-zero sticky)
 #
 # Every width comes from `widths(cfg)`, the same numbers the reference model uses.
 
@@ -90,7 +92,12 @@ function lane_int_term(io, c::DotConfig, w)
         Bp = nbits(a) + nbits(b)
         println(io, "    logic signed [$(Bp-1):0] prod;")
         println(io, "    assign prod = \$signed(a_c) * \$signed(b_c);")
-        println(io, "    assign term = $(sext("prod", Bp));")
+        if c.signext == :const
+            # prod = low - s·2^(Bp-1) = {~s, low} - 2^(Bp-1): the -2^(Bp-1) of every lane is one constant
+            println(io, "    assign term = {~prod[$(Bp-1)], prod[$(Bp-2):0]};   // sign extension → shared constant")
+        else
+            println(io, "    assign term = $(sext("prod", Bp));")
+        end
     end
 end
 
@@ -127,12 +134,13 @@ function emit_max_tree(io, names::Vector{String}, width::Int)
     return names[1]
 end
 
-# Emit the reduction of `terms` (Ws-bit two's complement); returns the sum signal name.
+# Reduce `terms` (Ws-bit words) to two words x, y with x + y = Σ terms (mod 2^Ws); y is
+# `nothing` for a single term. The caller emits the carry-propagate adder(s).
 function emit_tree(io, terms::Vector{String}, Ws::Int, kind::Symbol)
-    length(terms) == 1 && return terms[1]
+    length(terms) == 1 && return (terms[1], nothing)
     if kind == :adder
         level = 0
-        while length(terms) > 1
+        while length(terms) > 2
             nxt = String[]
             for j in 1:2:length(terms)
                 if j == length(terms)
@@ -146,7 +154,7 @@ function emit_tree(io, terms::Vector{String}, Ws::Int, kind::Symbol)
             end
             terms = nxt; level += 1
         end
-        return terms[1]
+        return (terms[1], terms[2])
     end
     # Word-level Wallace tree of 3:2 compressors (full adders on every bit), then one CPA.
     level = 0; n = 0
@@ -166,9 +174,7 @@ function emit_tree(io, terms::Vector{String}, Ws::Int, kind::Symbol)
         append!(nxt, terms[j:end])
         terms = nxt; level += 1
     end
-    println(io, "  logic [$(Ws-1):0] tree_sum;")
-    println(io, "  assign tree_sum = $(terms[1]) + $(terms[2]);   // the only carry-propagate adder")
-    return "tree_sum"
+    return (terms[1], terms[2])
 end
 
 # A pipeline boundary: registered when `reg`, a plain wire otherwise.
@@ -208,7 +214,13 @@ function emit_dot_string(c::DotConfig)
     int_path = is_int_only(c)
     specials = has_specials(c.a) || has_specials(c.b)
     fpout = c.out isa FPOut
+    fast = fpout && c.norm == :fast
+    TW = term_width(c, w)
     reg_terms, reg_sum, reg_out = c.stages >= 3, c.stages >= 2, c.stages >= 1
+    window = c.window !== nothing
+    # the exponent of the sum's LSB depends on inputs only through the MX scales and the window max
+    estatic = !(c.scale_a || c.scale_b || window)
+    ex = fast ? exp_plan(c, w) : nothing
 
     io = IOBuffer()
     println(io, SV_BANNER)
@@ -240,8 +252,7 @@ function emit_dot_string(c::DotConfig)
 
     # ---------------- per-lane: decode, multiply, align ----------------
     println(io, "  // ---------------- per lane: decode → product → align ----------------")
-    println(io, "  logic [$(K*Ws-1):0] terms_d;")
-    window = c.window !== nothing
+    println(io, "  logic [$(K*TW-1):0] terms_d;   // $(TW) bits per lane")
     window && println(io, "  logic [$(K*w.HpW-1):0] psh_all;")
     specials && println(io, "  logic [$(K-1):0] l_nan, l_pinf, l_ninf;")
     int_path || println(io, "  logic [$(K-1):0] negs;   // lanes whose term is one's-complemented")
@@ -252,7 +263,7 @@ function emit_dot_string(c::DotConfig)
     println(io, "  for (genvar i = 0; i < $K; i++) begin : g_lane")
     println(io, "    logic [$(WA-1):0] a_c;")
     println(io, "    logic [$(WB-1):0] b_c;")
-    println(io, "    logic [$(Ws-1):0] term;")
+    println(io, "    logic [$(TW-1):0] term;")
     println(io, "    assign a_c = a_i[$(WA)*i +: $(WA)];")
     println(io, "    assign b_c = b_i[$(WB)*i +: $(WB)];")
     if int_path
@@ -276,7 +287,13 @@ function emit_dot_string(c::DotConfig)
         end
         # One's complement here; the +1 of every negative lane is added once, as a popcount operand
         # of the reduction tree, instead of a Ws-bit incrementer per lane.
-        println(io, "    assign term = neg ? ~$(zext("pmag", w.Mw, Ws)) : $(zext("pmag", w.Mw, Ws));   // -x = ~x + 1")
+        if c.signext == :const
+            # ~zext(pmag) = (pmag ^ {Mw{neg}}) - neg·2^Mw (mod 2^Ws) = {~neg, pmag ^ {Mw{neg}}} - 2^Mw:
+            # the K copies of -2^Mw are one constant operand, so a lane is Mw+1 bits, not Ws.
+            println(io, "    assign term = {~neg, pmag ^ {$(w.Mw){neg}}};   // = (-1)^neg·pmag - neg + 2^Mw  (one's complement, sign ext. folded)")
+        else
+            println(io, "    assign term = neg ? ~$(zext("pmag", w.Mw, Ws)) : $(zext("pmag", w.Mw, Ws));   // -x = ~x + 1")
+        end
         println(io, "    assign negs[i] = neg;")
         window && println(io, "    assign psh_all[$(w.HpW)*i +: $(w.HpW)] = psh;")
         if specials
@@ -285,20 +302,18 @@ function emit_dot_string(c::DotConfig)
             println(io, "    assign l_ninf[i] = (a_inf | b_inf) & ~l_nan[i] &  neg;")
         end
     end
-    println(io, "    assign terms_d[$(Ws)*i +: $(Ws)] = term;")
+    println(io, "    assign terms_d[$(TW)*i +: $(TW)] = term;")
     println(io, "  end")
     println(io)
 
+    CW = bitlen(K)
     if !int_path
-        CW = bitlen(K)
         println(io, "  // Σ(+1) for the one's-complemented lanes: one small operand instead of $K incrementers")
         println(io, "  logic [$(CW-1):0] negcnt;")
         println(io, "  always_comb begin")
         println(io, "    negcnt = '0;")
         println(io, "    for (int k = 0; k < $K; k++) negcnt = negcnt + $(CW)'(negs[k]);")
         println(io, "  end")
-        println(io, "  logic [$(Ws-1):0] negfix;")
-        println(io, "  assign negfix = $(zext("negcnt", CW, Ws));")
         println(io)
     end
     if window
@@ -308,8 +323,8 @@ function emit_dot_string(c::DotConfig)
     end
 
     # block-level specials and the exponent of the sum's LSB
-    bound1 = Tuple{String,String,String}[("logic [$(K*Ws-1):0]", "terms_q", "terms_d")]
-    int_path || push!(bound1, ("logic [$(Ws-1):0]", "negfix_q", "negfix"))
+    bound1 = Tuple{String,String,String}[("logic [$(K*TW-1):0]", "terms_q", "terms_d")]
+    int_path || push!(bound1, ("logic [$(CW-1):0]", "negcnt_q", "negcnt"))
     if fpout
         nan_terms = String[]
         specials && push!(nan_terms, "(|l_nan)", "((|l_pinf) & (|l_ninf))")
@@ -319,15 +334,22 @@ function emit_dot_string(c::DotConfig)
         println(io, "  assign nan_d  = $(isempty(nan_terms) ? "1'b0" : join(nan_terms, " | "));")
         println(io, "  assign pinf_d = $(specials ? "|l_pinf" : "1'b0");")
         println(io, "  assign ninf_d = $(specials ? "|l_ninf" : "1'b0");")
-        C = w.lsb - 127 * (c.scale_a + c.scale_b) + (window ? w.Sp - c.window : 0)
-        parts = [slit(C)]
-        c.scale_a && push!(parts, "\$signed({8'b0, xa_i})")
-        c.scale_b && push!(parts, "\$signed({8'b0, xb_i})")
-        window && push!(parts, "\$signed({$(16 - w.HpW)'b0, emax})")
-        println(io, "  logic signed [15:0] e_lsb_d;   // the sum's LSB has weight 2^e_lsb")
+        EW = fast ? ex.XW : 16
+        C = e_lsb_const(c, w)
+        parts = [sl(C, EW)]
+        c.scale_a && push!(parts, "\$signed({$(EW - 8)'b0, xa_i})")
+        c.scale_b && push!(parts, "\$signed({$(EW - 8)'b0, xb_i})")
+        window && push!(parts, "\$signed({$(EW - w.HpW)'b0, emax})")
+        println(io, "  logic signed [$(EW-1):0] e_lsb_d;   // the sum's LSB has weight 2^e_lsb")
         println(io, "  assign e_lsb_d = $(join(parts, " + "));")
         append!(bound1, [("logic", "nan_q1", "nan_d"), ("logic", "pinf_q1", "pinf_d"),
-                         ("logic", "ninf_q1", "ninf_d"), ("logic signed [15:0]", "e_lsb_q1", "e_lsb_d")])
+                         ("logic", "ninf_q1", "ninf_d")])
+        ebound = ("logic signed [$(EW-1):0]", "e_lsb_q1", "e_lsb_d")
+        if fast && estatic
+            emit_boundary(io, false, [ebound])     # a constant: never registered
+        else
+            push!(bound1, ebound)
+        end
     end
     println(io)
     println(io, "  // ---------------- stage boundary: terms ($(reg_terms ? "registered" : "wire")) ----------------")
@@ -335,14 +357,45 @@ function emit_dot_string(c::DotConfig)
     println(io)
 
     # ---------------- reduction ----------------
-    tnames = ["terms_q[$(Ws*i) +: $(Ws)]" for i in 0:K-1]
-    int_path || push!(tnames, "negfix_q")
+    # Constant operand: the folded sign extensions (signext=:const).
+    cst = big(0)
+    if c.signext == :const
+        if !int_path
+            cst -= big(K) << w.Mw
+        elseif int_mul_lanes(c)
+            cst -= big(K) << (nbits(c.a) + nbits(c.b) - 1)
+        end
+    end
+    cst = mod(cst, big(2)^Ws)
+    opnd(i) = TW == Ws ? "terms_q[$(Ws*i) +: $(Ws)]" : "{$(Ws - TW)'b0, terms_q[$(TW*i) +: $(TW)]}"
+    tnames = [opnd(i) for i in 0:K-1]
+    if !int_path
+        println(io, "  logic [$(Ws-1):0] negfix;")
+        if cst == 0
+            println(io, "  assign negfix = $(zext("negcnt_q", CW, Ws));")
+        elseif CW <= w.Mw && (cst & ((big(1) << w.Mw) - 1)) == 0 && w.Mw < Ws
+            # the constant's low Mw bits are zero and the count fits below them: concatenate, no adder
+            println(io, "  assign negfix = {$(hexlit(Ws - w.Mw, cst >> w.Mw)), $(zext("negcnt_q", CW, w.Mw))};   // popcount | constant $(cst_comment(cst, Ws))")
+        else
+            println(io, "  assign negfix = $(zext("negcnt_q", CW, Ws)) + $(hexlit(Ws, cst));   // popcount + constant $(cst_comment(cst, Ws))")
+        end
+        push!(tnames, "negfix")
+    elseif cst != 0
+        push!(tnames, "$(hexlit(Ws, cst))")   # constant operand $(cst_comment(cst, Ws))
+    end
     println(io, "  // ---------------- reduction: $(length(tnames)) operands → 1 ($(c.tree == :csa ? "3:2 CSA tree + CPA" : "adder tree")) ----------------")
-    root = emit_tree(io, tnames, Ws, c.tree)
+    x, y = emit_tree(io, tnames, Ws, c.tree)
+    println(io, "  logic [$(Ws-1):0] tree_sum;")
+    println(io, "  assign tree_sum = $(y === nothing ? x : "$x + $y");   // the only carry-propagate adder")
     println(io)
-    bound2 = Tuple{String,String,String}[("logic [$(Ws-1):0]", "sum_q", root)]
+    bound2 = Tuple{String,String,String}[("logic [$(Ws-1):0]", "sum_q", "tree_sum")]
+    fast && (pre = emit_exp_precompute(io, c, w, ex))
     fpout && append!(bound2, [("logic", "nan_q", "nan_q1"), ("logic", "pinf_q", "pinf_q1"),
-                              ("logic", "ninf_q", "ninf_q1"), ("logic signed [15:0]", "e_lsb_q", "e_lsb_q1")])
+                              ("logic", "ninf_q", "ninf_q1")])
+    fpout && !fast && push!(bound2, ("logic signed [15:0]", "e_lsb_q", "e_lsb_q1"))
+    if fast
+        estatic ? emit_boundary(io, false, pre) : append!(bound2, pre)
+    end
     println(io, "  // ---------------- stage boundary: sum ($(reg_sum ? "registered" : "wire")) ----------------")
     emit_boundary(io, reg_sum, bound2)
     println(io)
@@ -350,7 +403,7 @@ function emit_dot_string(c::DotConfig)
     # ---------------- output ----------------
     println(io, "  logic [$(WO-1):0] result_d;")
     if fpout
-        emit_normalize_round(io, c, w)
+        fast ? emit_normalize_round_fast(io, c, w, ex) : emit_normalize_round(io, c, w)
     else
         OB = c.out.bits
         if OB >= Ws
@@ -386,6 +439,164 @@ function emit_dot_string(c::DotConfig)
     println(io)
     println(io, "endmodule")
     return String(take!(io))
+end
+
+cst_comment(cst, Ws) = (v = cst >= big(2)^(Ws - 1) ? cst - big(2)^Ws : cst; "= $(v) mod 2^$(Ws)")
+
+"Constant part of the sum's LSB exponent (the MX scales and the window max are added in hardware)."
+e_lsb_const(c::DotConfig, w) =
+    w.lsb - 127 * (c.scale_a + c.scale_b) + (c.window !== nothing ? w.Sp - c.window : 0)
+
+"""
+    exp_plan(cfg, w) -> NamedTuple
+
+Static ranges and widths for the fast normalizer. `mag` (= |sum|) has `Wm = Ws-1` bits; bit k
+weighs 2^(e_lsb+k). With `B` the output bias:
+
+- `rsub = 1-B-e_lsb`: the bit of `mag` that weighs 2^(1-B) (the smallest normal exponent). A
+  leading one above it is a normal result, below it a subnormal one.
+- `r = max(msb(mag), rsub)`, clamped to `Rc = Wm+MB+1`: the bit that lands on the output's
+  implicit-one position. One right shift of `{mag, (MB+1)'b0}` by `r` gives `{M, g}`
+  (the hardware finds `r0 = max(msb(mag - sgn), rsub)` and corrects it to `r0 + 1` when needed).
+- `ebase = B+e_lsb` (mod 2^EB): the biased exponent of a leading one at bit r is `r + ebase`.
+- `rovf = emaxf-B-e_lsb`: `r >= rovf` ⇔ biased exponent ≥ all-ones (overflow before rounding).
+
+`XW` is a signed width that holds every one of these over the full range of the scales and of
+the window maximum, so no arithmetic wraps.
+"""
+function exp_plan(c::DotConfig, w)
+    o = c.out::FPOut
+    EB, MB = o.ebits, o.mbits
+    B = bias(o); emaxf = (1 << EB) - 1
+    Wm = w.Ws - 1
+    Rc = Wm + MB + 1
+    C = e_lsb_const(c, w)
+    elo = C
+    ehi = C + 255 * (c.scale_a + c.scale_b) + (c.window !== nothing ? (1 << w.HpW) - 1 : 0)
+    vals = [elo, ehi, 1 - B - ehi, 1 - B - elo, emaxf - B - ehi, emaxf - B - elo,
+            B + elo, B + ehi, Rc + 1, Wm, 255 + (1 << w.HpW)]
+    XW = maximum(v -> bitlen(abs(v)) + 1, vals)
+    RW = bitlen(Rc)
+    RW2 = bitlen(Rc + 1)
+    return (; EB, MB, B, emaxf, Wm, Rc, XW, RW, RW2, SW=bitlen(Wm - 1))
+end
+
+sl(v::Integer, W::Int) = v < 0 ? "-$(W)'sd$(-v)" : "$(W)'sd$v"
+
+# Everything the fast back end needs from e_lsb, computed beside the reduction tree (off the
+# critical path); returns the boundary entries (registered with the sum when stages >= 2).
+function emit_exp_precompute(io, c::DotConfig, w, ex)
+    (; XW, RW, RW2, Wm, Rc, EB, B, emaxf, SW) = ex
+    println(io, "  // exponent bookkeeping from e_lsb (off the critical path)")
+    println(io, "  logic signed [$(XW-1):0] rsub, rovf, ebw;")
+    println(io, "  logic [$(Wm-1):0] sent_d;")
+    println(io, "  logic r_hi_d;")
+    println(io, "  logic [$(RW-1):0] r_fix_d;")
+    println(io, "  logic [$(RW2-1):0] rovf_d;")
+    println(io, "  logic [$(EB-1):0] ebase_d;")
+    println(io, "  assign rsub    = $(sl(1 - B, XW)) - e_lsb_q1;      // mag bit of weight 2^(1-bias)")
+    println(io, "  assign rovf    = $(sl(emaxf - B, XW)) - e_lsb_q1;  // mag bit of weight 2^(emax_field-bias)")
+    println(io, "  assign ebw     = $(sl(B, XW)) + e_lsb_q1;")
+    println(io, "  assign ebase_d = ebw[$(EB-1):0];                  // biased exponent of mag bit 0 (mod 2^$EB)")
+    println(io, "  assign r_hi_d  = (rsub >= $(sl(Wm, XW)));           // every result is subnormal: r = rsub")
+    println(io, "  assign r_fix_d = (rsub >= $(sl(Rc, XW))) ? $(RW)'d$(Rc) : rsub[$(RW-1):0];")
+    println(io, "  assign sent_d  = (rsub >= $(sl(0, XW)) && !r_hi_d) ? ($(Wm)'d1 << rsub[$(SW-1):0]) : '0;   // sentinel caps the LZC")
+    println(io, "  assign rovf_d  = (rovf <= $(sl(0, XW))) ? '0 : (rovf > $(sl(Rc, XW))) ? $(RW2)'d$(Rc + 1) : rovf[$(RW2-1):0];")
+    return Tuple{String,String,String}[("logic [$(Wm-1):0]", "sent_q", "sent_d"), ("logic", "r_hi_q", "r_hi_d"),
+        ("logic [$(RW-1):0]", "r_fix_q", "r_fix_d"), ("logic [$(RW2-1):0]", "rovf_q", "rovf_d"),
+        ("logic [$(EB-1):0]", "ebase_q", "ebase_d")]
+end
+
+"""
+    emit_lzd(io, pfx, src, W, lead) -> (pos, valid)
+
+Log-depth leading-one (`lead=true`) or trailing-one detector over the `W`-bit signal `src`:
+a binary tree of (valid, position) pairs, one 2:1 mux level per tree level. `pos` is the bit
+index of the most (least) significant one; `valid` is 0 when `src` is all zeros.
+"""
+function emit_lzd(io, pfx, src, W, lead::Bool)
+    N = max(2, nextpow(2, W)); n = trailing_zeros(N)
+    println(io, "  logic [$(N-1):0] $(pfx)_v0;")
+    println(io, "  assign $(pfx)_v0 = $(N == W ? src : "{$(N-W)'b0, $src}");")
+    for L in 1:n
+        cnt = N >> L
+        println(io, "  logic [$(cnt-1):0] $(pfx)_v$L;")
+        println(io, "  logic [$(cnt*L-1):0] $(pfx)_p$L;")
+        println(io, "  for (genvar j = 0; j < $cnt; j++) begin : g_$(pfx)$L")
+        hi, lo = "$(pfx)_v$(L-1)[2*j+1]", "$(pfx)_v$(L-1)[2*j]"
+        println(io, "    assign $(pfx)_v$L[j] = $hi | $lo;")
+        if L == 1
+            println(io, "    assign $(pfx)_p1[j] = $(lead ? hi : "~$lo");")
+        else
+            ph = "$(pfx)_p$(L-1)[$(L-1)*(2*j+1) +: $(L-1)]"
+            pl = "$(pfx)_p$(L-1)[$(L-1)*(2*j) +: $(L-1)]"
+            println(io, "    assign $(pfx)_p$L[$L*j +: $L] = ",
+                    lead ? "{$hi, $hi ? $ph : $pl};" : "{~$lo, $lo ? $pl : $ph};")
+        end
+        println(io, "  end")
+    end
+    return ("$(pfx)_p$n", "$(pfx)_v$n[0]")
+end
+
+# Fast single normalization + rounding of sum_q·2^e_lsb to the float output.
+#
+# |S| needs a carry chain (-S = ~S + 1), so it is not put in front of the leading-one search:
+#   m1  = S ^ {sgn}        one's complement, one XOR level: m1 = |S| - sgn
+#   mag = m1 + sgn         |S|, an incrementer running in PARALLEL with the leading-one tree
+#   r0  = max(msb(m1), rsub)
+# msb(|S|) is msb(m1) or msb(m1)+1 (only when m1+1 carries into a new bit, i.e. |S| is a power of
+# two), so the shifter output keeps one extra bit on top and a 1-bit mux corrects r0 → r0 + top.
+function emit_normalize_round_fast(io, c::DotConfig, w, ex)
+    o = c.out::FPOut
+    (; EB, MB, emaxf, Wm, RW, RW2) = ex
+    Ws = w.Ws
+    WO = 1 + EB + MB
+    nan = hexlit(WO, canonical_nan(o))
+    pinf, ninf = hexlit(WO, inf_code(o, false)), hexlit(WO, inf_code(o, true))
+    ovf_mag = c.rounding == :rne ? "{$(EB)'h$(string(emaxf, base=16)), $(MB)'h0}" :
+              "{$(EB)'h$(string(emaxf - 1, base=16)), {$(MB){1'b1}}}"
+    CWd = RW + 1
+    println(io, "  // ---------------- normalize once, round once ($(c.rounding)) → $(o): fast ----------------")
+    println(io, "  logic sgn;")
+    println(io, "  logic [$(Wm-1):0] m1, mag, lzd_in;")
+    println(io, "  assign sgn    = sum_q[$(Ws-1)];")
+    println(io, "  assign m1     = sum_q[$(Ws-2):0] ^ {$(Wm){sgn}};   // one's complement: |S| - sgn")
+    println(io, "  assign mag    = m1 + $(Wm)'(sgn);                   // |S| (< 2^$(Wm)), in parallel with the leading-one tree")
+    println(io, "  assign lzd_in = m1 | sent_q;                        // sentinel: the search stops at the subnormal boundary")
+    lpos, _ = emit_lzd(io, "lod", "lzd_in", Wm, true)
+    tpos, tval = emit_lzd(io, "tzd", "sum_q[$(Ws-2):0]", Wm, false)   # trailing zeros of S = of |S|
+    println(io, "  logic [$(RW-1):0] r0;")
+    println(io, "  logic [$(Wm+MB+1):0] ysh;")
+    println(io, "  logic [$(MB):0] M;")
+    println(io, "  logic [$(EB-1):0] rexp0, rexp1, Ef;")
+    println(io, "  logic [$(CWd-1):0] tzg;")
+    println(io, "  logic top, is_zero, g, st, inc, ovf_pre, ovf;")
+    println(io, "  logic [$(EB+MB):0] pk, pk_r;")
+    println(io, "  assign r0      = r_hi_q ? r_fix_q : $(RW)'($lpos);")
+    println(io, "  assign ysh     = {1'b0, mag, $(MB+1)'b0} >> r0;      // the only shifter: bit r0 → implicit-one position")
+    println(io, "  assign top     = ysh[$(MB+2)];                        // |S| = 2^(r0+1): the +sgn carried one bit higher")
+    println(io, "  assign M       = top ? ysh[$(MB+2):2] : ysh[$(MB+1):1];")
+    println(io, "  assign g       = top ? ysh[1] : ysh[0];")
+    println(io, "  // sticky: some one below the guard bit ⇔ trailing zeros < r-$(MB+1), with r = r0 + top")
+    println(io, "  assign tzg     = $(CWd)'($tpos) + $(CWd)'d$(MB+1);")
+    println(io, "  assign st      = $tval & (top ? (tzg <= $(CWd)'(r0)) : (tzg < $(CWd)'(r0)));")
+    println(io, "  assign is_zero = ~$tval;")
+    println(io, "  assign rexp0   = $(EB)'(r0) + ebase_q;                // $(EB)-bit exponent adds, beside the shifter")
+    println(io, "  assign rexp1   = rexp0 + $(EB)'d1;")
+    println(io, "  assign Ef      = ~M[$(MB)] ? '0 : top ? rexp1 : rexp0;  // no implicit one → subnormal, field 0")
+    println(io, "  assign ovf_pre = top ? ($(RW2+1)'(r0) + $(RW2+1)'d1 >= $(RW2+1)'(rovf_q)) : ($(RW2+1)'(r0) >= $(RW2+1)'(rovf_q));")
+    println(io, "  assign pk      = {1'b0, Ef, M[$(MB-1):0]};")
+    println(io, "  assign inc     = ", c.rounding == :rne ? "g & (st | M[0]);   // ties to even" : "1'b0;   // toward zero")
+    println(io, "  assign pk_r    = pk + {$(EB+MB)'b0, inc};             // carries into the exponent (incl. subnormal → normal)")
+    println(io, "  assign ovf     = ovf_pre | (pk_r[$(EB+MB-1):$(MB)] == '1);")
+    println(io, "  always_comb begin")
+    println(io, "    if      (nan_q)   result_d = $nan;")
+    println(io, "    else if (pinf_q)  result_d = $pinf;")
+    println(io, "    else if (ninf_q)  result_d = $ninf;")
+    println(io, "    else if (is_zero) result_d = '0;")
+    println(io, "    else if (ovf)     result_d = {sgn, $ovf_mag};")
+    println(io, "    else              result_d = {sgn, pk_r[$(EB+MB-1):0]};")
+    println(io, "  end")
 end
 
 # Single normalization + rounding of `sum_q * 2^e_lsb_q` to the float output format.

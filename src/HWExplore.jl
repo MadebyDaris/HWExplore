@@ -21,7 +21,7 @@ export register_unroll_hint!, get_unroll_hint, clear_unroll_hints!
 
 # DFG types
 export Opcode, OP_ARG, OP_CONST, OP_ADD, OP_SUB, OP_MUL, OP_RET
-export OP_SHR, OP_SHL, OP_AND, OP_OR, OP_XOR, OP_MOD, OP_MUX, OP_REG
+export OP_SHR, OP_SAR, OP_SHL, OP_AND, OP_OR, OP_XOR, OP_MOD, OP_MUX, OP_REG
 export OP_PRIMITIVE, OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE, OP_LTU, OP_LEU, OP_GTU, OP_GEU
 export DFGNode, HWGraph, OP_LATENCY
 
@@ -40,6 +40,11 @@ export PrimitiveSpec, PRIMITIVES, register_primitive!
 # Block dot-product engine generator (number formats → bit-exact model → RTL → verify/synth).
 # Kept as a submodule to avoid name clashes: `using HWExplore.DotGen`.
 export DotGen
+# Design-space exploration of HWGraph kernels: `using HWExplore.DSE`.
+export DSE
+# GPUCompiler-based compilation (typed Julia IR with overlays, LLVM IR for HLS):
+# `using HWExplore.FPGACompiler`.
+export FPGACompiler
 
 # Internals
 
@@ -57,6 +62,7 @@ include("Frontend/IRFrontend.jl")
 
 # Hardware Generation
 include("HWGen/PrimitiveLibrary.jl")
+include("HWGen/Timing.jl")
 include("HWGen/Scheduler.jl")
 include("HWGen/ResourceAllocator.jl")
 include("HWGen/FSMAnalysis.jl")
@@ -64,6 +70,9 @@ include("HWGen/VerilogEmitter.jl")
 include("HWGen/ResourceSharing.jl")
 include("HWGen/DispatcherEmitter.jl")
 include("DotGen/DotGen.jl")
+include("DSE/DSE.jl")
+include("Frontend/FPGA_Compiler.jl")
+using .FPGACompiler: register_unroll_hint!, get_unroll_hint, clear_unroll_hints!
 
 # Hardware-description macros (need the Opcode enum and emitters above)
 include("Core/HWMacros.jl")

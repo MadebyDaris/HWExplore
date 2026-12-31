@@ -4,7 +4,7 @@
 # delay is ABC's critical-path estimate. Good for comparing design points; real
 # post-layout numbers need the OpenROAD flow.
 
-export find_liberty, synth_dot, SynthResult
+export find_liberty, synth_rtl, synth_dot, SynthResult
 
 const REPO_ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 
@@ -45,32 +45,65 @@ struct SynthResult
     delay_ps::Float64
     flops::Int
     log::String
+    netlist::String     # the mapped gate-level netlist (`<dir>/<top>.net.v`), for `equiv_check`
 end
 
 """
-    synth_dot(cfg; pdk="sg13g2", dir=mktempdir()) -> SynthResult
+    synth_rtl(rtl, top; pdk="sg13g2", dir=mktempdir(), abc_script=ABC_SCRIPT, retime=false) -> SynthResult
 
-Flatten, synthesize and map `cfg`'s RTL to the PDK's standard cells; report
-cell area, cell count, flip-flop count and ABC's critical-path delay.
+Flatten, synthesize and map `top` (from one `.sv` file or a vector of them) to the PDK's
+standard cells; report cell area, cell count, flip-flop count and ABC's critical-path delay,
+and write the mapped netlist to `<dir>/<top>.net.v` (`netlist`; see [`equiv_check`](@ref)).
+Every caller (DotGen sweeps, `HWExplore.DSE`) goes through this one script, so numbers from
+different generators are comparable (as long as they use the same `abc_script`).
+
+`retime=true` lets ABC move flip-flops through the logic before mapping (see the comment
+in the body). Only flops without a reset can move, so emit with
+`emit_verilog(...; retimable=true)`.
 """
-function synth_dot(c::DotConfig; pdk::AbstractString="sg13g2", dir::AbstractString=mktempdir(),
-                   rtl::Union{Nothing,String}=nothing)
+function synth_rtl(rtl::Union{AbstractString,AbstractVector{<:AbstractString}}, top::AbstractString;
+                   pdk::AbstractString="sg13g2", dir::AbstractString=mktempdir(),
+                   abc_script::AbstractString=ABC_SCRIPT, retime::Bool=false)
     Sys.which("yosys") === nothing && error("yosys not found on PATH")
     lib = find_liberty(pdk)
-    rtl === nothing && (rtl = emit_dot(c, dir))
-    ys = joinpath(dir, "$(c.name).ys")
+    srcs = join(rtl isa AbstractString ? [rtl] : rtl, " ")
+    mkpath(dir)
+    ys = joinpath(dir, "$(top).ys")
+    net = joinpath(dir, "$(top).net.v")
+    logf = joinpath(dir, "$(top).synth.log")
+    map_cmds = if retime
+        # Hand the reset-free flops to ABC with the logic (`abc -dff`) and retime them for
+        # minimum delay (`retime -M 4`, on the AIG, before mapping). Flops with an async
+        # reset (control, and the register driving the output) are mapped to library cells
+        # first, so ABC sees them as fixed boxes: given to ABC they move too, enables
+        # notwithstanding (a register in a feedback loop can still travel around the loop).
+        # ABC's `dretime` uses unit delays and made mapped delay worse here; `retime` on
+        # the mapped netlist crashes ABC.
+        script = replace(abc_script, r"^\+?strash;" => "+strash;retime,-M,4;strash;")
+        """
+        dfflegalize -cell \$_DFF_P_ 01 -cell \$_DFF_PN0_ 01 -cell \$_DFF_PN1_ 01
+        dfflibmap -liberty $lib t:\$_DFF_PN0_ t:\$_DFF_PN1_
+        abc -dff -liberty $lib -script $script
+        dfflibmap -liberty $lib
+        """
+    else
+        """
+        dfflibmap -liberty $lib
+        abc -liberty $lib -script $abc_script
+        """
+    end
     write(ys, """
-    read_verilog -sv $rtl
-    synth -flatten -top $(c.name)
-    dfflibmap -liberty $lib
-    abc -liberty $lib -script +strash;dch,-f;map,-M,1;topo;dnsize;stime,-p
+    read_verilog -sv $srcs
+    synth -flatten -top $(top)
+    $map_cmds
     opt_clean
     stat -liberty $lib
+    write_verilog -noattr $net
     """)
-    log = read(ignorestatus(`yosys -q -l $(joinpath(dir, "$(c.name).synth.log")) -s $ys`), String)
-    log = read(joinpath(dir, "$(c.name).synth.log"), String)
+    run(pipeline(ignorestatus(`yosys -q -l $logf -s $ys`); stdout=devnull, stderr=devnull))
+    log = isfile(logf) ? read(logf, String) : ""
     area = match(r"Chip area for (?:top )?module.*?:\s*([0-9.]+)", log)
-    area === nothing && error("synthesis failed; see $(joinpath(dir, "$(c.name).synth.log"))")
+    area === nothing && error("synthesis failed; see $logf")
     # Only the final `stat -liberty` block: "<count> <area> cells", then one line per cell type.
     cm = collect(eachmatch(r"^\s*(\d+)\s+\S+\s+cells$"m, log))
     isempty(cm) && error("could not parse cell count from yosys log")
@@ -78,5 +111,29 @@ function synth_dot(c::DotConfig; pdk::AbstractString="sg13g2", dir::AbstractStri
     block = log[cm[end].offset:area.offset]
     flops = sum((parse(Int, m[1]) for m in eachmatch(r"^\s*(\d+)\s+\S+\s+\S*(?:df|DF|dff|DFF)\S*$"m, block)); init=0)
     delays = [parse(Float64, m[1]) for m in eachmatch(r"Delay\s*=\s*([0-9.]+)\s*ps", log)]
-    return SynthResult(parse(Float64, area[1]), cells, isempty(delays) ? NaN : maximum(delays), flops, log)
+    return SynthResult(parse(Float64, area[1]), cells, isempty(delays) ? NaN : maximum(delays), flops, log, net)
+end
+
+"""
+ABC mapping scripts. Keep one script per study, so its points are comparable.
+
+- `ABC_SCRIPT`: map for delay, then downsize. No buffering, so a high-fanout net stays on
+  one small gate and its delay can dominate the critical path (DotGen's sweeps use this).
+- `ABC_SCRIPT_SIZED`: the same plus `buffer -p; upsize`, which buffers high-fanout nets and
+  upsizes gates on the critical path, closer to what placement and timing repair would do.
+  `HWExplore.DSE` uses it: the select lines of a shared unit's operand mux fan out to
+  every operand bit, and unbuffered they made shared designs look up to 2.5× slower.
+"""
+const ABC_SCRIPT = "+strash;dch,-f;map,-M,1;topo;dnsize;stime,-p"
+const ABC_SCRIPT_SIZED = "+strash;dch,-f;map,-M,1;topo;buffer,-p;upsize;dnsize;stime,-p"
+
+"""
+    synth_dot(cfg; pdk="sg13g2", dir=mktempdir(), rtl=nothing) -> SynthResult
+
+Synthesize `cfg`'s engine with [`synth_rtl`](@ref) (emitting its RTL first unless `rtl` is given).
+"""
+function synth_dot(c::DotConfig; pdk::AbstractString="sg13g2", dir::AbstractString=mktempdir(),
+                   rtl::Union{Nothing,String}=nothing)
+    rtl === nothing && (rtl = emit_dot(c, dir))
+    return synth_rtl(rtl, c.name; pdk, dir)
 end

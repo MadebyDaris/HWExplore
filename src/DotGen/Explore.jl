@@ -105,7 +105,7 @@ metric meaningful under cancellation; any correctly rounded FP32 result scores â
 function accuracy(c::DotConfig, blocks)
     c.out isa FPOut || error("accuracy() needs a float output format")
     exact_cfg = DotConfig(c.name * "_exact", c.a, c.b, c.scale_a, c.scale_b, c.block, c.out, nothing,
-                          c.rounding, c.tree, c.stages)
+                          c.rounding, c.tree, c.stages, c.norm, c.signext)
     errs = Float64[]
     nexact = 0
     for (a, b, xa, xb) in blocks

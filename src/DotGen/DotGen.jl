@@ -12,6 +12,7 @@ include("RefModel.jl")
 include("Emitter.jl")
 include("Verify.jl")
 include("Synth.jl")
+include("Equiv.jl")
 include("Explore.jl")
 
 end # module DotGen
