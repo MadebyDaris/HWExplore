@@ -111,6 +111,13 @@ end
     @test_throws ErrorException DotConfig(stages=4)
     @test DotConfig(a="mxfp4", b="mxfp8").name == "hwx_dot_mxfp4_mxfp8e4m3_k32_fp32"
     @test DotConfig(a="mxint8", b="mxfp4").name == "hwx_dot_mxint8_mxfp4_k32_fp32"
+    @test_throws ErrorException DotConfig(norm=:lza)
+    @test_throws ErrorException DotConfig(signext=:none)
+    @test DotConfig(norm=:serial, signext=:full).name == "hwx_dot_mxfp4_mxfp8e4m3_k32_fp32_nserial_sxfull"
+    @test DotConfig(a="int8", b="int8", acc="int32", norm=:serial).name == "hwx_dot_int8_int8_k32_int32"  # no float back end
+    @test DotGen.term_width(DotConfig(a="mxfp8", b="mxfp8")) == DotGen.widths(DotConfig(a="mxfp8", b="mxfp8")).Mw + 1
+    @test DotGen.term_width(DotConfig(a="int8", b="int8", acc="int32")) == 16
+    @test DotGen.term_width(DotConfig(a="ternary", b="int8", acc="int32")) == DotGen.widths(DotConfig(a="ternary", b="int8", acc="int32")).Ws
 end
 
 @testset "RTL structure" begin
@@ -118,9 +125,24 @@ end
     @test occursin("module hwx_dot_mxfp4_mxfp8e4m3_k32_fp32 (", sv)
     @test occursin("input  logic [127:0] a_i", sv) && occursin("input  logic [255:0] b_i", sv)
     @test occursin("xa_i", sv) && occursin("xb_i", sv)
-    @test count("tree_sum = ", sv) == 1                                # exactly one carry-propagate adder
     @test length(collect(eachmatch(r"assign csa\d+_s ", sv))) == 31   # 33 operands → 31 compressors
     @test occursin("negcnt", sv)                                      # ~x + popcount, no per-lane negate
+    # norm=:fast: one CPA, leading-one tree on the one's complement, one shifter, no serial negate
+    @test count("tree_sum = ", sv) == 1
+    @test occursin("g_lod1", sv) && occursin("g_tzd1", sv) && count(" >> r0;", sv) == 1
+    @test occursin("m1 | sent_q", sv)
+    @test !occursin("-sum_q", sv) && !occursin("if (mag[k])", sv)
+    # norm=:serial: the original chain, one CPA
+    ser = emit_dot_string(DotConfig(a="mxfp4", b="mxfp8", block=32, norm=:serial))
+    @test count("tree_sum = ", ser) == 1 && occursin("-sum_q", ser) && occursin("if (mag[k])", ser)
+    # signext=:const: lanes are Mw+1 bits and one constant row holds the K sign extensions
+    w = DotGen.widths(DotConfig(a="mxfp4", b="mxfp8"))
+    @test occursin("logic [$(32 * (w.Mw + 1) - 1):0] terms_d", sv)
+    full = emit_dot_string(DotConfig(a="mxfp4", b="mxfp8", block=32, signext=:full))
+    @test occursin("logic [$(32 * w.Ws - 1):0] terms_d", full)
+    # no MX scales and no window: the exponent bookkeeping is constant, so stage 3 registers none of it
+    @test !occursin("e_lsb_q1 <=", emit_dot_string(DotConfig(a="fp8", b="fp8", stages=3)))
+    @test occursin("e_lsb_q1 <=", emit_dot_string(DotConfig(a="mxfp8", b="mxfp8", stages=3)))
     # ternary lanes have no multiplier
     t = emit_dot_string(DotConfig(a="ternary", b="int8", acc="int32"))
     @test !occursin(r"\$signed\(a_c\) \*", t) && occursin("no multiplier", t)
@@ -157,7 +179,13 @@ if Sys.which("verilator") !== nothing
     @testset "Verilator: bit-exact against the reference model" begin
         for kw in [(a="mxfp4", b="mxfp4", block=4, stages=0),
                    (a="mxfp4", b="mxfp8e5m2", block=8, acc="bf16", stages=3, window=12),
-                   (a="ternary", b="int8", block=16, acc="int16", stages=1)]
+                   (a="ternary", b="int8", block=16, acc="int16", stages=1),
+                   # the original back end and full sign extension stay bit-exact too
+                   (a="mxfp4", b="mxfp8", block=8, stages=2, norm=:serial, signext=:full),
+                   (a="mxfp4", b="mxfp8", block=8, stages=2, norm=:fast, signext=:full),
+                   (a="mxfp8e5m2", b="mxfp8", block=8, acc="fp16", stages=1, rounding=:rtz, tree=:adder),
+                   (a="int8", b="int8", block=8, acc="fp32", stages=3),
+                   (a="fp8e4m3", b="fp8e4m3", block=8, acc="bf16", stages=2)]
             r = verify_dot(DotConfig(; kw...); nrand=500, verbose=false)
             @test r.errors == 0
             @test r.vectors >= 500
@@ -165,6 +193,26 @@ if Sys.which("verilator") !== nothing
     end
 else
     @info "verilator not on PATH; skipping simulation tests"
+end
+
+if Sys.which("yosys") !== nothing && (Sys.which("yosys-abc") !== nothing || Sys.which("abc") !== nothing) &&
+   (try DotGen.find_liberty("sg13g2"); true catch; false end)
+    @testset "formal: fast back end + constant sign extension ≡ the original (ABC)" begin
+        # gold: the original RTL (norm=:serial, signext=:full); gate: the new defaults, synthesized
+        prove(kw; gate_kw=(;)) = begin
+            old = DotConfig(; kw..., norm=:serial, signext=:full)
+            new = DotConfig(; kw..., gate_kw..., norm=:fast, signext=:const)
+            d = mktempdir()
+            s = synth_dot(new; dir=d)
+            equiv_check(emit_dot(old, d), old.name, s.netlist; gate_top=new.name, valid="valid_o",
+                        depth=kw.stages + 4, timeout=300, dir=joinpath(d, "miter")).status
+        end
+        @test prove((a="mxfp4", b="mxfp4", block=4, stages=0)) == :proved        # combinational: CEC
+        @test prove((a="int8", b="int8", acc="fp32", block=4, stages=1)) == :proved
+        @test prove((a="mxfp4", b="mxfp4", block=4, stages=0); gate_kw=(rounding=:rtz,)) == :failed  # control
+    end
+else
+    @info "yosys/abc/SG13G2 liberty not found; skipping formal tests"
 end
 
 end

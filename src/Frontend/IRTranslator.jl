@@ -63,7 +63,7 @@ const JULIA_OP_MAP = Dict{Symbol,Opcode}(
     :or_int => OP_OR,
     :xor_int => OP_XOR,
     :lshr_int => OP_SHR,
-    :ashr_int => OP_SHR,
+    :ashr_int => OP_SAR,
     :shl_int => OP_SHL,
 
     # Comparison intrinsics
@@ -100,7 +100,10 @@ const BASE_OP_MAP = Dict{Any,Opcode}(
     :& => OP_AND,
     :| => OP_OR,
     :⊻ => OP_XOR,
-    :>> => OP_SHR,
+    :xor => OP_XOR,
+    :>> => OP_SAR,      # arithmetic for signed operands; _typed_opcode turns it into OP_SHR for unsigned
+    :>>> => OP_SHR,
+    :ifelse => OP_MUX,  # ifelse(cond, a, b): inputs [cond, a, b], like a branch merge
     :<< => OP_SHL,
     :(==) => OP_EQ,
     :(!=) => OP_NEQ,
@@ -228,10 +231,119 @@ function translate_ir_to_dfg(ir::IR, name::String; argtypes=nothing)
         ssa_map[arg] = id
     end
 
+    # Forward control-flow graph, used to turn branch merges (and several returns) into muxes.
+    # Each edge is (target, side, condition): `br T unless c` is the :iffalse edge of c, the
+    # branch or fall-through after it is the :iftrue edge, a lone branch is :always. Returns go
+    # to a virtual EXIT block. Back edges (loops) are left out; they become OP_REG below.
+    nb = length(blks)
+    EXIT = nb + 1
+    fsucc = [Tuple{Int,Symbol,Any}[] for _ in 1:EXIT]
+    for (i, b) in enumerate(blks)
+        lastcond = nothing
+        brs = branches(b)
+        for br in brs
+            tgt = isreturn(br) ? EXIT : br.block
+            if !isreturn(br) && br.condition !== nothing
+                side, c = :iffalse, br.condition
+                lastcond = br.condition
+            else
+                side, c = lastcond === nothing ? (:always, nothing) : (:iftrue, lastcond)
+            end
+            (tgt == EXIT || tgt > i) && push!(fsucc[i], (tgt, side, c))
+        end
+        if i < nb && (isempty(brs) || (!isreturn(last(brs)) && last(brs).condition !== nothing))
+            push!(fsucc[i], (i + 1, lastcond === nothing ? :always : :iftrue, lastcond))   # fall-through
+        end
+    end
+    fpred = [Int[] for _ in 1:EXIT]
+    for i in 1:EXIT, (t, _, _) in fsucc[i]
+        t in fpred[t] || i in fpred[t] || push!(fpred[t], i)
+    end
+    # Dominators: forward edges only go to higher block numbers, so one pass in order suffices.
+    dom = [Set{Int}() for _ in 1:EXIT]
+    dom[1] = Set([1])
+    for b in 2:EXIT
+        ps = [p for p in fpred[b] if !isempty(dom[p])]
+        dom[b] = isempty(ps) ? Set([b]) : union(intersect((dom[p] for p in ps)...), Set([b]))
+    end
+    # Dominators of a block form a chain; the immediate one is the deepest (largest set).
+    idom_of(b) = (ds = [d for d in dom[b] if d != b]; isempty(ds) ? 0 : ds[argmax([length(dom[d]) for d in ds])])
+    dominates(a, b) = a in dom[b]
+
+    one_id = Ref(0)
+    function mk_node(op, inputs, at_blk; bw=32)
+        id = new_id()
+        nodes[id] = DFGNode(id, op, bw, inputs, nothing, 0, 0, nothing, Dict{Symbol,Any}())
+        fsm.node_state[id] = at_blk
+        return id
+    end
+    function literal(c, pos, at_blk)
+        pos && return c
+        if one_id[] == 0
+            one_id[] = new_id()
+            nodes[one_id[]] = DFGNode(one_id[], OP_CONST, 32, Int[], 1, 0, 0, nothing, Dict{Symbol,Any}())
+        end
+        return mk_node(OP_XOR, [c, one_id[]], at_blk)        # !c for a 0/1 condition
+    end
+    # The conditions under which an edge into M is the one taken, as (condition node, polarity):
+    # the edge's own branch, then every branch on the dominator chain from its source up to
+    # idom(M) whose two sides lead to different places.
+    function edge_literals(M, P, side, cvar)
+        lits = Tuple{Int,Bool}[]
+        side == :always || push!(lits, (resolve_operand(cvar), side == :iftrue))
+        D = idom_of(M)
+        cur = P
+        while cur != D && cur != 0
+            C = idom_of(cur)
+            C == 0 && break
+            st = [t for (t, sd, _) in fsucc[C] if sd == :iftrue]
+            sf = [(t, c) for (t, sd, c) in fsucc[C] if sd == :iffalse]
+            if length(st) == 1 && length(sf) == 1
+                dt = st[1] == cur || dominates(st[1], cur)
+                df = sf[1][1] == cur || dominates(sf[1][1], cur)
+                dt != df && push!(lits, (resolve_operand(sf[1][2]), dt))
+            end
+            cur = C
+        end
+        return lits
+    end
+    # Value of a merge: incoming = [(pred, side, cond, value id)], one per edge into M.
+    # The last edge is the default; each earlier one wins when its conditions hold (exactly
+    # one edge is taken, so the order doesn't matter).
+    function branch_select(M, incoming, at_blk)
+        length(incoming) == 1 && return incoming[1][4]
+        v = incoming[end][4]
+        for (P, side, cvar, val) in reverse(incoming[1:end-1])
+            lits = edge_literals(M, P, side, cvar)
+            isempty(lits) && error("[IRTranslator] can't work out when block $P's value reaches block $M")
+            bw = max(nodes[val].bit_width, nodes[v].bit_width)
+            if length(lits) == 1
+                c, pos = lits[1]
+                v = mk_node(OP_MUX, pos ? [c, val, v] : [c, v, val], at_blk; bw)
+            else
+                sel = foldl((a, l) -> mk_node(OP_AND, [a, literal(l[1], l[2], at_blk)], at_blk), lits[2:end];
+                            init=literal(lits[1][1], lits[1][2], at_blk))
+                v = mk_node(OP_MUX, [sel, val, v], at_blk; bw)
+            end
+        end
+        return v
+    end
+    phi_in = Dict{Any,Vector{Tuple{Int,Symbol,Any,Int}}}()   # block argument => incoming edges
+    ret_in = Tuple{Int,Symbol,Any,Int}[]                      # returned values
+
     # Walk basic blocks and translate statements
     for (blk_idx, block) in enumerate(blks)
         # Register FSM state for this block
         fsm.states[blk_idx] = FSMState(blk_idx, nothing, Int[], nothing, nothing)
+
+        # Block arguments reached from several forward edges become muxes on the branch
+        # conditions (all forward predecessors have been translated by now).
+        if blk_idx > 1
+            for targ in arguments(block)
+                ins = get(phi_in, targ, nothing)
+                ins !== nothing && length(ins) >= 2 && (ssa_map[targ] = branch_select(blk_idx, ins, blk_idx))
+            end
+        end
 
         # Process statements in this block
         for (var, stmt) in block
@@ -290,8 +402,40 @@ function translate_ir_to_dfg(ir::IR, name::String; argtypes=nothing)
                     bw = nodes[input_ids[1]].bit_width
                 end
 
+                # Signedness decides the operator for >> and the comparisons
+                vtype = _value_type(nodes, opcode == OP_MUX ? input_ids[2:end] : input_ids)
+                opcode = _typed_opcode(opcode, vtype)
+                rtype = opcode in (OP_EQ, OP_NEQ, OP_LT, OP_LE, OP_GT, OP_GE, OP_LTU, OP_LEU, OP_GTU, OP_GEU) ? Bool : vtype
+
+                # Julia parses `a + b + c` and `a * b * c` as one call with 3+ operands.
+                # Nodes are binary, so build a balanced tree (integer + and * wrap, so they
+                # are associative and the tree computes the same value in fewer levels).
+                expected = opcode == OP_MUX ? 3 : 2
+                if length(input_ids) > expected
+                    opcode in (OP_ADD, OP_MUL, OP_AND, OP_OR, OP_XOR) ||
+                        error("[IRTranslator] $(callee) with $(length(input_ids)) operands can't be lowered to binary $(opcode) nodes")
+                    level = copy(input_ids)
+                    while length(level) > 1
+                        next = Int[]
+                        for k in 1:2:length(level)
+                            if k == length(level)
+                                push!(next, level[k])
+                            else
+                                tid = new_id()
+                                nodes[tid] = DFGNode(tid, opcode, bw, [level[k], level[k+1]], nothing, 0, 0, nothing,
+                                                     Dict{Symbol,Any}(), rtype)
+                                fsm.node_state[tid] = blk_idx
+                                push!(next, tid)
+                            end
+                        end
+                        level = next
+                    end
+                    ssa_map[var] = level[1]
+                    continue
+                end
+
                 id = new_id()
-                node = DFGNode(id, opcode, bw, input_ids, nothing, 0, 0, nothing, Dict{Symbol,Any}())
+                node = DFGNode(id, opcode, bw, input_ids, nothing, 0, 0, nothing, Dict{Symbol,Any}(), rtype)
                 nodes[id] = node
                 ssa_map[var] = id
                 fsm.node_state[id] = blk_idx
@@ -395,19 +539,21 @@ function translate_ir_to_dfg(ir::IR, name::String; argtypes=nothing)
         end
 
         # Process branches (control flow)
+        blk_lastcond = nothing
         for br in branches(block)
+            br_side, br_cond = if !isreturn(br) && br.condition !== nothing
+                (:iffalse, br.condition)
+            else
+                blk_lastcond === nothing ? (:always, nothing) : (:iftrue, blk_lastcond)
+            end
+            !isreturn(br) && br.condition !== nothing && (blk_lastcond = br.condition)
             if isreturn(br)
-                # ReturnNode → OP_RET
+                # Returned values are collected; one OP_RET (behind a mux if there are
+                # several returns) is added after the walk.
                 ret_val = br.args[1]
                 dep_id = resolve_operand(ret_val)
                 if dep_id !== nothing && dep_id != -1
-                    id = new_id()
-                    node = DFGNode(id, OP_RET, nodes[dep_id].bit_width, [dep_id],
-                        nothing, 0, 0, nothing, Dict{Symbol,Any}())
-                    nodes[id] = node
-                    push!(graph_outputs, id)
-                    # Map the return node to the block it was created in.   
-                    fsm.node_state[id] = blk_idx
+                    push!(ret_in, (blk_idx, br_side, br_cond, dep_id))
                 end
             else
                 # GotoNode / GotoIfNot (conditional or unconditional branch)
@@ -502,43 +648,16 @@ function translate_ir_to_dfg(ir::IR, name::String; argtypes=nothing)
                                     push!(fsm.states[target_id].back_edge_preds, blk_idx)
                                 end
                             else
-                                # Case B: normal forward-edge merge
-                                if existing_node.op == OP_MUX
-                                    # Already a MUX. Chain a new MUX rather than
-                                    # clobbering inputs[2] (fixes the >2-predecessor drop).
-                                    select_id = fsm.states[target_id].entry_cond
-                                    if select_id === nothing
-                                        select_id = existing_id
-                                    end
-                                    bw = max(existing_node.bit_width,
-                                        haskey(nodes, dep_id) ? nodes[dep_id].bit_width : 32)
-                                    chain_mux_id = new_id()
-                                    chain_mux = DFGNode(chain_mux_id, OP_MUX, bw,
-                                        [select_id, existing_id, dep_id],
-                                        nothing, 0, 0, nothing, Dict{Symbol,Any}())
-                                    nodes[chain_mux_id] = chain_mux
-                                    ssa_map[targ_var] = chain_mux_id
-                                    fsm.node_state[chain_mux_id] = target_id
-                                else
-                                    # First collision: promote to MUX
-                                    mux_id = new_id()
-                                    select_id = fsm.states[target_id].entry_cond
-                                    if select_id === nothing
-                                        select_id = existing_id
-                                    end
-                                    bw = max(nodes[existing_id].bit_width,
-                                        haskey(nodes, dep_id) ? nodes[dep_id].bit_width : 32)
-                                    mux_node = DFGNode(mux_id, OP_MUX, bw,
-                                        [select_id, existing_id, dep_id],
-                                        nothing, 0, 0, nothing, Dict{Symbol,Any}())
-                                    nodes[mux_id] = mux_node
-                                    ssa_map[targ_var] = mux_id
-                                    fsm.node_state[mux_id] = target_id
-                                end
+                                # Case B: normal forward-edge merge. Collected here and turned
+                                # into a mux on the branch conditions when the target block is
+                                # reached (see branch_select).
+                                push!(get!(phi_in, targ_var, Tuple{Int,Symbol,Any,Int}[]),
+                                      (blk_idx, br_side, br_cond, dep_id))
                             end
                         else
                             # First assignment to this target variable
                             ssa_map[targ_var] = dep_id
+                            is_back_edge || (phi_in[targ_var] = [(blk_idx, br_side, br_cond, dep_id)])
                         end
                     end
                 end
@@ -562,6 +681,17 @@ function translate_ir_to_dfg(ir::IR, name::String; argtypes=nothing)
     end
 
     # Finalize
+
+    # One OP_RET: with several returns (e.g. a `?:` as the last expression), the returned
+    # value is a mux on the branch conditions, like any other merge.
+    if !isempty(ret_in)
+        at = maximum(r[1] for r in ret_in)
+        val = branch_select(EXIT, ret_in, at)
+        id = new_id()
+        nodes[id] = DFGNode(id, OP_RET, nodes[val].bit_width, [val], nothing, 0, 0, nothing, Dict{Symbol,Any}())
+        push!(graph_outputs, id)
+        fsm.node_state[id] = at
+    end
 
     # If no OP_RET was created (e.g., void-like function), add one
     if isempty(graph_outputs) && !isempty(nodes)
@@ -616,6 +746,31 @@ function _resolve_opcode(callee)
     end
 
     return nothing
+end
+
+# Julia type of the values an operation works on: the first operand that is not a literal
+# (a literal like the 8 in `x >> 8` is an Int64 whatever x is), else the first operand.
+function _value_type(nodes, input_ids)
+    ts = [(nodes[i].op == OP_CONST, nodes[i].julia_type) for i in input_ids if haskey(nodes, i)]
+    for (isconst, t) in ts
+        !isconst && t isa Type && return t
+    end
+    for (_, t) in ts
+        t isa Type && return t
+    end
+    return nothing
+end
+
+# Pick the signed or unsigned form of an operator from the operand type. Unknown types keep
+# the default: arithmetic `>>` and signed comparisons (the common Int32 case).
+function _typed_opcode(op::Opcode, t)
+    t isa Type && t <: Unsigned || return op
+    op == OP_SAR && return OP_SHR
+    op == OP_LT && return OP_LTU
+    op == OP_LE && return OP_LEU
+    op == OP_GT && return OP_GTU
+    op == OP_GE && return OP_GEU
+    return op
 end
 
 """

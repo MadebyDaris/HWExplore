@@ -83,7 +83,7 @@ end
 # Ordinary operators, whose latency the chaining rules derive from their delay.
 delay_timed(node) = node.op ∉ (OP_ARG, OP_CONST, OP_RET, OP_REG) && !is_primitive_node(node)
 
-# ---- Operation chaining --------------------------------------------------------------
+# ---- Operation chaining
 #
 # Rules when `graph.clock_ps = T > 0` (times in ps from the start of cycle 1, the cycle in
 # which start_i is high; compute may start in cycle 1, unlike the default rules):
